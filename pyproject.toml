@@ -1,0 +1,26 @@
+[project]
+name = "target-research-agent"
+version = "0.1.0"
+description = "Cancer target research agent with cited evidence, human review, and evaluation"
+readme = "README.md"
+authors = [
+    { name = "siminsupply-cell" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+target-research-agent = "target_research_agent:main"
+
+[build-system]
+requires = ["uv_build>=0.10.12,<0.11.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
+
+[tool.ruff]
+line-length = 100
