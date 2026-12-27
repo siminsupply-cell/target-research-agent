@@ -22,4 +22,12 @@ tests/
 uv sync
 uv run pytest
 uv run ruff check .
+
+# run the PubMed MCP server (stdio)
+uv run pubmed-mcp
+
+# integration tests that hit the real NCBI API
+uv run pytest -m network
 ```
+
+Set `NCBI_API_KEY` / `NCBI_EMAIL` in `.env` for higher PubMed rate limits.

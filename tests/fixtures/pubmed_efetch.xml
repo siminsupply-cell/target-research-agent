@@ -1,0 +1,53 @@
+<?xml version="1.0" ?>
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID>12345678</PMID>
+      <Article>
+        <Journal>
+          <JournalIssue>
+            <PubDate><Year>2021</Year></PubDate>
+          </JournalIssue>
+          <Title>New England Journal of Medicine</Title>
+        </Journal>
+        <ArticleTitle>Sotorasib for Lung Cancers with <i>KRAS</i> p.G12C Mutation</ArticleTitle>
+        <Abstract>
+          <AbstractText Label="BACKGROUND">Sotorasib showed activity in KRAS G12C cancers.</AbstractText>
+          <AbstractText Label="METHODS">We conducted a <i>phase 2</i> trial.</AbstractText>
+          <AbstractText>Unlabeled tail text.</AbstractText>
+        </Abstract>
+        <AuthorList>
+          <Author><LastName>Skoulidis</LastName><Initials>F</Initials></Author>
+          <Author><LastName>Li</LastName><Initials>BT</Initials></Author>
+          <Author><LastName>Dy</LastName><Initials>GK</Initials></Author>
+          <Author><LastName>Price</LastName><Initials>TJ</Initials></Author>
+          <Author><LastName>Falchook</LastName><Initials>GS</Initials></Author>
+        </AuthorList>
+        <ELocationID EIdType="doi">10.1056/NEJMoa2103695</ELocationID>
+      </Article>
+    </MedlineCitation>
+    <PubmedData>
+      <ArticleIdList>
+        <ArticleId IdType="pubmed">12345678</ArticleId>
+        <ArticleId IdType="doi">10.1056/NEJMoa2103695</ArticleId>
+      </ArticleIdList>
+    </PubmedData>
+  </PubmedArticle>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID>87654321</PMID>
+      <Article>
+        <Journal>
+          <JournalIssue>
+            <PubDate><MedlineDate>1999-2000</MedlineDate></PubDate>
+          </JournalIssue>
+          <Title>Old Oncology Letters</Title>
+        </Journal>
+        <ArticleTitle>An old paper without abstract</ArticleTitle>
+        <AuthorList>
+          <Author><LastName>Doe</LastName><Initials>J</Initials></Author>
+        </AuthorList>
+      </Article>
+    </MedlineCitation>
+  </PubmedArticle>
+</PubmedArticleSet>
