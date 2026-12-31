@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Target Research Agent</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="top-bar">
+    <div class="top-bar-inner">
+      <div class="brand">Target Research</div>
+      <form id="run-form" class="run-form" aria-label="发起新调研">
+        <input
+          id="target-input"
+          type="text"
+          name="target"
+          placeholder="输入靶点，如 KRAS G12C / EGFR"
+          autocomplete="off"
+          required
+        >
+        <select id="preset-select" name="preset" aria-label="调研范围">
+          <option value="quick">快速（2 章节）</option>
+          <option value="full">完整（6 章节）</option>
+        </select>
+        <label class="hitl-toggle" title="有待复核结论时暂停，等待人工确认后再输出终稿">
+          <input id="hitl-checkbox" type="checkbox" checked>
+          <span>人工复核</span>
+        </label>
+        <button id="run-btn" type="submit">开始调研</button>
+      </form>
+      <div class="history-wrap">
+        <label class="sr-only" for="history-select">历史记录</label>
+        <select id="history-select" aria-label="切换历史记录">
+          <option value="">暂无记录</option>
+        </select>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="panel pipeline-panel" aria-labelledby="pipeline-heading">
+      <div class="panel-head">
+        <h2 id="pipeline-heading">链路过程</h2>
+        <span id="pipeline-meta" class="meta-text"></span>
+      </div>
+      <div id="pipeline-body" class="timeline" aria-live="polite">
+        <p class="empty-hint">在顶部输入靶点开始调研，或选择一条历史记录。</p>
+      </div>
+    </section>
+
+    <section class="panel report-panel" aria-labelledby="report-heading">
+      <div class="panel-head">
+        <div class="report-title-group">
+          <h2 id="report-heading">调研结果</h2>
+          <span id="report-status"></span>
+        </div>
+        <div class="filter-group" role="group" aria-label="筛选结论状态">
+          <button type="button" class="filter-btn active" data-filter="all">全部</button>
+          <button type="button" class="filter-btn" data-filter="supported">已验证</button>
+          <button type="button" class="filter-btn" data-filter="needs_review">待复核</button>
+        </div>
+      </div>
+      <div id="report-body" class="report-body">
+        <p class="empty-hint">调研完成后，这里会展示结构化章节与可点击的原始引用。</p>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

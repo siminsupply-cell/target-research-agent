@@ -97,3 +97,27 @@ async def test_non_2xx_not_cached(tmp_path):
             with pytest.raises(httpx.HTTPStatusError):
                 await client.get_text(URL)
     assert len(calls) == 2
+
+
+async def test_post_json_caches_and_distinguishes_payloads(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"ok": True, "n": len(calls)})
+
+    async with make_client(handler, tmp_path) as client:
+        a = await client.post_json(URL, {"query": "q1", "variables": {"id": "1"}})
+        a_again = await client.post_json(URL, {"variables": {"id": "1"}, "query": "q1"})
+        b = await client.post_json(URL, {"query": "q1", "variables": {"id": "2"}})
+    assert a == a_again == {"ok": True, "n": 1}
+    assert b == {"ok": True, "n": 2}
+    assert len(calls) == 2
+
+
+async def test_client_ignores_env_proxies(monkeypatch, tmp_path):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7897")
+    async with CachedHttpClient(cache_path=tmp_path / "c.db") as client:
+        assert client._client._trust_env is False
+        assert client._client._mounts == {}

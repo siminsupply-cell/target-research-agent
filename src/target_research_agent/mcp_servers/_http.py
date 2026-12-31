@@ -30,9 +30,24 @@ def _default_cache_path() -> Path:
     return Path(os.environ.get("CACHE_DIR", ".cache")) / "http_cache.db"
 
 
-def _cache_key(url: str, params: dict[str, Any]) -> str:
-    visible = {k: v for k, v in params.items() if k not in _SECRET_PARAMS}
-    canonical = url + "?" + json.dumps(visible, sort_keys=True, default=str)
+def _cache_key(
+    url: str,
+    params: dict[str, Any] | None = None,
+    *,
+    method: str = "GET",
+    json_body: dict[str, Any] | None = None,
+) -> str:
+    if method == "GET" and json_body is None:
+        visible = {k: v for k, v in (params or {}).items() if k not in _SECRET_PARAMS}
+        canonical = url + "?" + json.dumps(visible, sort_keys=True, default=str)
+    else:
+        visible = {k: v for k, v in (params or {}).items() if k not in _SECRET_PARAMS}
+        canonical = (
+            f"{method} {url}?"
+            + json.dumps(visible, sort_keys=True, default=str)
+            + "\n"
+            + json.dumps(json_body, sort_keys=True, default=str)
+        )
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
@@ -48,8 +63,12 @@ class CachedHttpClient:
         min_interval: float = 0.0,
         base_delay: float = 1.0,
     ):
+        # Always connect directly: ignore Clash/system/shell proxy env vars.
         self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout), transport=transport, follow_redirects=True
+            timeout=httpx.Timeout(timeout),
+            transport=transport,
+            follow_redirects=True,
+            trust_env=False,
         )
         self._ttl = ttl_seconds
         self._max_retries = max_retries
@@ -107,9 +126,16 @@ class CachedHttpClient:
                     pass
         return self._base_delay * (2**attempt) + random.uniform(0, self._base_delay * 0.5)
 
-    async def get_text(self, url: str, params: dict[str, Any] | None = None) -> str:
+    async def _request_text(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> str:
         params = dict(params or {})
-        key = _cache_key(url, params)
+        key = _cache_key(url, params, method=method, json_body=json_body)
         cached = self._cache_get(key)
         if cached is not None:
             return cached
@@ -121,7 +147,9 @@ class CachedHttpClient:
                 await asyncio.sleep(self._backoff(attempt - 1, last_response))
             try:
                 await self._throttle()
-                response = await self._client.get(url, params=params)
+                response = await self._client.request(
+                    method, url, params=params or None, json=json_body
+                )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc, last_response = exc, None
                 continue
@@ -138,5 +166,11 @@ class CachedHttpClient:
             detail = f"{type(last_exc).__name__}: {str(last_exc) or 'connection failed'}"
         raise UpstreamError(url, detail)
 
+    async def get_text(self, url: str, params: dict[str, Any] | None = None) -> str:
+        return await self._request_text("GET", url, params=params)
+
     async def get_json(self, url: str, params: dict[str, Any] | None = None) -> Any:
         return json.loads(await self.get_text(url, params))
+
+    async def post_json(self, url: str, payload: dict[str, Any]) -> Any:
+        return json.loads(await self._request_text("POST", url, json_body=payload))
