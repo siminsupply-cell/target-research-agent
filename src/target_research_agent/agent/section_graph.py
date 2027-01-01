@@ -213,6 +213,74 @@ def _extract_evidence_map(messages: list) -> dict[str, str]:
     return evidence
 
 
+def _normalize_tool_call_ids(msg: AIMessage) -> AIMessage:
+    """Ensure every tool call on an AIMessage has a non-empty, unique id."""
+    if not isinstance(msg, AIMessage) or not msg.tool_calls:
+        return msg
+    seen: set[str] = set()
+    needs_fix = False
+    fixed_calls = []
+    for idx, tc in enumerate(msg.tool_calls):
+        cid = str(tc.get("id") or "").strip()
+        if not cid or cid in seen:
+            needs_fix = True
+            cid = f"call-{idx}-{len(seen)}"
+            while cid in seen:
+                cid = f"{cid}-x"
+            fixed_calls.append({**tc, "id": cid})
+        else:
+            fixed_calls.append(tc)
+        seen.add(cid)
+    if not needs_fix:
+        return msg
+    return msg.model_copy(update={"tool_calls": fixed_calls})
+
+
+def sanitize_tool_messages(messages: list) -> list:
+    """Ensure every AIMessage(tool_calls) is followed by matching ToolMessages (prevents 400 errors)."""
+    sanitized: list = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = messages[i]
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            expected = [
+                (str(tc.get("id") or ""), str(tc.get("name") or "tool"))
+                for tc in msg.tool_calls
+            ]
+            # Gather all immediately following ToolMessages.
+            j = i + 1
+            tool_msgs: list[ToolMessage] = []
+            while j < n and isinstance(messages[j], ToolMessage):
+                tool_msgs.append(messages[j])
+                j += 1
+
+            # If this is a trailing unanswered AIMessage (e.g., turn limit hit), drop it cleanly.
+            if not tool_msgs and j == n:
+                break
+
+            seen_ids = {str(tm.tool_call_id) for tm in tool_msgs}
+            sanitized.append(msg)
+            sanitized.extend(tool_msgs)
+            for cid, tname in expected:
+                if cid and cid not in seen_ids:
+                    sanitized.append(
+                        ToolMessage(
+                            content="Tool call did not return a response.",
+                            tool_call_id=cid,
+                            name=tname,
+                        )
+                    )
+            i = j
+        elif isinstance(msg, ToolMessage):
+            # Drop orphaned ToolMessage with no preceding AIMessage(tool_calls).
+            i += 1
+        else:
+            sanitized.append(msg)
+            i += 1
+    return sanitized
+
+
 def build_section_graph(
     llm: BaseChatModel, tools: list[BaseTool], max_turns: int = 6
 ):
@@ -232,7 +300,9 @@ def build_section_graph(
                 HumanMessage(f"Research the {state['section']} section for {state['target']}.")
             )
             messages = new_messages
-        reply = await bound_llm.ainvoke([_system_message(state), *messages])
+        safe_history = sanitize_tool_messages(messages)
+        reply = await bound_llm.ainvoke([_system_message(state), *safe_history])
+        reply = _normalize_tool_call_ids(reply)
         new_messages.append(reply)
         return {"messages": new_messages, "turns": state.get("turns", 0) + 1}
 
@@ -248,23 +318,26 @@ def build_section_graph(
 
     async def finalize(state: SectionState) -> dict[str, Any]:
         section: SectionName = state["section"]
-        messages = list(state["messages"])
-        evidence = _extract_evidence_map(state["messages"])
+        raw_messages = list(state["messages"])
+        evidence = _extract_evidence_map(raw_messages)
         limit_hit = bool(
-            messages and isinstance(messages[-1], AIMessage) and messages[-1].tool_calls
+            raw_messages
+            and isinstance(raw_messages[-1], AIMessage)
+            and raw_messages[-1].tool_calls
         )
-        if limit_hit:
-            # Don't pass unanswered tool_calls to the structured-output call.
-            messages = messages[:-1]
-        prompt = [
+        safe_messages = sanitize_tool_messages(
+            raw_messages[:-1] if limit_hit else raw_messages
+        )
+        base_prompt = [
             _system_message(state),
-            *messages,
+            *safe_messages,
             HumanMessage(FINALIZE_PROMPT),
         ]
 
         draft: SectionDraft | None = None
         error: str | None = None
-        for _ in range(2):
+        prompt = base_prompt
+        for attempt in range(2):
             try:
                 draft = await draft_llm.ainvoke(prompt)
                 if draft is not None:
@@ -272,6 +345,17 @@ def build_section_graph(
                 error = "no SectionDraft tool call"
             except (OutputParserException, ValidationError) as exc:
                 error = f"{type(exc).__name__}: {exc}"
+            if attempt == 0:
+                # Give explicit repair feedback so the model doesn't repeat a disabled search tool call.
+                prompt = [
+                    *base_prompt,
+                    HumanMessage(
+                        f"Your previous response could not be parsed ({error}). "
+                        "All search and fetch tools are DISABLED. "
+                        "Do NOT call any other tool — invoke ONLY the `SectionDraft` tool now "
+                        "with your summary and claims."
+                    ),
+                ]
         if draft is None:
             return {
                 "result": Section(
@@ -283,7 +367,7 @@ def build_section_graph(
                 "evidence": evidence,
             }
 
-        fetched = _fetched_ids(state["messages"], state.get("prefetched_ids"))
+        fetched = _fetched_ids(raw_messages, state.get("prefetched_ids"))
         claims = []
         for claim in draft.claims:
             unfetched = [

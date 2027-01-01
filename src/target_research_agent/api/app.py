@@ -321,7 +321,13 @@ def _distill_steps(spans: list[Span]) -> list[dict[str, Any]]:
             rep = out.get("report") or {}
             sec_cnt = len(rep.get("sections") or [])
             claim_cnt = sum(len(sec.get("claims") or []) for sec in (rep.get("sections") or []))
-            summary = f"汇总 {sec_cnt} 个章节，共 {claim_cnt} 条结论" if rep else "正在汇总报告…"
+            dropped = int(out.get("dedup_dropped") or 0)
+            dedup_note = f"（跨章节去重 {dropped} 条）" if dropped else ""
+            summary = (
+                f"汇总 {sec_cnt} 个章节，共 {claim_cnt} 条结论{dedup_note}"
+                if rep
+                else "正在汇总报告…"
+            )
             steps.append(
                 {
                     "id": s.span_id,

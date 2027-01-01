@@ -78,6 +78,7 @@ async def research_target(
                 tools,
                 checkpointer=checkpointer,
                 use_planner=use_planner,
+                deduplicate=True,
                 human_in_the_loop=human_in_the_loop,
             )
             config = {"configurable": {"thread_id": tid}, "callbacks": [tracer]}

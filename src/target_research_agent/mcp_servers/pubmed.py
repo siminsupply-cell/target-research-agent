@@ -22,8 +22,9 @@ _client: CachedHttpClient | None = None
 def _get_client() -> CachedHttpClient:
     global _client
     if _client is None:
+        # Stay safely below NCBI's 3 req/s (no key) / 10 req/s (with key) burst thresholds.
         _client = CachedHttpClient(
-            min_interval=0.11 if os.environ.get("NCBI_API_KEY") else 0.34,
+            min_interval=0.12 if os.environ.get("NCBI_API_KEY") else 0.42,
         )
     return _client
 

@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from .models import (
     ALL_SECTIONS,
     CitationCheckResult,
+    DeduplicationPlan,
     PlanStep,
     Report,
     ResearchPlan,
@@ -24,7 +25,12 @@ from .models import (
     Section,
     SectionName,
 )
-from .prompts import OUTPUT_GUARDRAIL_PROMPT, PLANNER_PROMPT, SECTION_SCOPES
+from .prompts import (
+    DEDUPLICATE_PROMPT,
+    OUTPUT_GUARDRAIL_PROMPT,
+    PLANNER_PROMPT,
+    SECTION_SCOPES,
+)
 from .section_graph import (
     build_section_graph,
     collect_ids_from_payload,
@@ -376,6 +382,7 @@ def build_report_graph(
     *,
     checkpointer: BaseCheckpointSaver | None = None,
     use_planner: bool = True,
+    deduplicate: bool = False,
     human_in_the_loop: bool = False,
     max_section_turns: int = 6,
     section_graph: Any | None = None,
@@ -389,6 +396,9 @@ def build_report_graph(
 
     planner_llm = llm.bind_tools([ResearchPlan], tool_choice="auto") | PydanticToolsParser(
         tools=[ResearchPlan], first_tool_only=True
+    )
+    dedup_llm = llm.bind_tools([DeduplicationPlan], tool_choice="auto") | PydanticToolsParser(
+        tools=[DeduplicationPlan], first_tool_only=True
     )
     verifier_llm = llm.bind_tools(
         [CitationCheckResult], tool_choice="auto"
@@ -622,6 +632,50 @@ def build_report_graph(
             if name not in plan_names:
                 ordered_sections.append(sec)
 
+        dedup_dropped = 0
+        if deduplicate and len(ordered_sections) >= 2:
+            compact_sections = [
+                {
+                    "section": sec.name,
+                    "claims": [
+                        {"claim_key": f"{sec.name}:{idx}", "text": c.text}
+                        for idx, c in enumerate(sec.claims)
+                    ],
+                }
+                for sec in ordered_sections
+                if sec.claims
+            ]
+            if len(compact_sections) >= 2:
+                try:
+                    dedup_plan = await dedup_llm.ainvoke(
+                        [
+                            HumanMessage(
+                                DEDUPLICATE_PROMPT.format(
+                                    payload=json.dumps(
+                                        compact_sections, ensure_ascii=False, indent=2
+                                    )
+                                )
+                            )
+                        ]
+                    )
+                except (OutputParserException, ValidationError):
+                    dedup_plan = None
+                if dedup_plan and dedup_plan.drop_keys:
+                    drop_set = set(dedup_plan.drop_keys)
+                    for sec in ordered_sections:
+                        if len(sec.claims) <= 3:
+                            continue
+                        kept_claims = []
+                        remaining = len(sec.claims)
+                        for idx, claim in enumerate(sec.claims):
+                            key = f"{sec.name}:{idx}"
+                            if key in drop_set and remaining > 3:
+                                dedup_dropped += 1
+                                remaining -= 1
+                                continue
+                            kept_claims.append(claim)
+                        sec.claims = kept_claims
+
         resolved = (
             ResolvedTarget.model_validate(state["resolved_target"])
             if state.get("resolved_target")
@@ -637,6 +691,7 @@ def build_report_graph(
         return {
             "sections": [s.model_dump(mode="json") for s in ordered_sections],
             "report": report.model_dump(mode="json"),
+            "dedup_dropped": dedup_dropped,
         }
 
     async def output_guardrail(state: ReportState) -> dict[str, Any]:

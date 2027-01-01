@@ -15,7 +15,7 @@ from ..agent.llm import make_llm
 from ..agent.models import Report, SectionName
 from ..agent.run import research_target
 from ..agent.tracing import TrajectoryStore
-from .judge import evaluate_with_judge
+from .judge import evaluate_with_judge, extract_evidence_from_spans
 from .metrics import (
     aggregate_summary,
     format_comparison_markdown,
@@ -96,7 +96,10 @@ async def run_evaluation(
             spans = store.get_run(run_id)
             judge_eval = None
             if use_judge and active_judge_llm is not None and report is not None:
-                judge_eval = await evaluate_with_judge(active_judge_llm, case, report)
+                evidence = extract_evidence_from_spans(spans)
+                judge_eval = await evaluate_with_judge(
+                    active_judge_llm, case, report, evidence=evidence
+                )
 
             results.append(
                 score_case(

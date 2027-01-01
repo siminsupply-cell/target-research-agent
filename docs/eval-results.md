@@ -90,3 +90,60 @@
 - 复盘 `judge.summary` 时发现一个典型现象：独立裁判模型多次怀疑 `PMID 42xxxxxx` 和 `NCT07xxxxxx` 为“超出公开范围的 future-dated 编造编号”，因此扣减了 `faithfulness_score`。
 - 但查验原始日志可见，这些编号（如 `PMID 42840361`、`42507968`）均是 **PubMed / ClinicalTrials.gov 实时 API 真实返回的 2026 年文献与试验**！原因在于裁判模型本身训练知识截止较早，且当前 `judge.py` 仅向裁判传入报告 JSON、未附带原始工具检索证据摘要。
 - **改进方向**：后续可在 `judge.py` 中传入精简后的 `evidence` 原文片段（与 `output_guardrail` 共享），即可消除裁判的知识截止误判，让 `Faithfulness` 评分更准确。
+
+---
+
+## 五、基于 v1 误差分析的定向优化（v1 → v2 改动记录）
+
+针对第四节定位出的 4 类问题，在不改变评测集和被测/裁判模型的前提下，实施了以下 4 项定向优化并补齐对应单元测试（`uv run pytest -q` 增至 83 passed）：
+
+| 发现的问题 | 优化改动 | 改动位置 |
+| :--- | :--- | :--- |
+| **1. 跨章节重复叙述**（`Conciseness` 仅 3.56） | ① 在 `SECTION_SCOPES` / `SYSTEM_PROMPT` / `PLANNER_PROMPT` 中明确 6 章节互不重叠边界；② 在 `assemble_report` 新增轻量 `DeduplicationPlan` 跨章节去重步骤（只删冗余 `claim_key`，不改写原文/引用，每章保底至少 3 条） | `agent/prompts.py`<br>`agent/models.py`<br>`agent/report_graph.py`<br>`agent/run.py`<br>`api/app.py` |
+| **2. `finalize` 误调检索工具 + 偶发 400 消息序列错配** | ① 在 `finalize` 提示词明确“检索工具已关闭，只允许调用 `SectionDraft`”，并在首次解析失败后把具体错误反馈给重试轮；② 新增 `sanitize_tool_messages()` 与 `_normalize_tool_call_ids()`，保证每条 `AIMessage(tool_calls)` 都有完整对应的 `ToolMessage` 响应 | `agent/section_graph.py`<br>`agent/prompts.py` |
+| **3. 6 章节并发触发 PubMed 429 限流风暴** | ① 无 `NCBI_API_KEY` 时的限流间隔从 `0.34s` 调优至 `0.42s`（避开 3 req/s 突发红线）；② 提示词约束每章最多 1–2 次聚焦 `search_pubmed` + 1 次 `fetch_abstracts` | `mcp_servers/pubmed.py`<br>`agent/prompts.py` |
+| **4. 独立裁判存在知识截止偏置** | 新增 `extract_evidence_from_spans()`，将本次实时检索到的 `{source:id -> snippet}` 摘要随报告一并传给裁判模型，明确告知实时 API 返回的 2026 年 PMID/NCT 均为真实记录，按“结论 vs 检索原文”打分 | `eval/judge.py`<br>`eval/runner.py` |
+
+---
+
+## 六、v2 复测结果与 v1 → v2 前后对比
+
+复测命令：`uv run target-research-eval --judge --name v2-optimized`  
+对比命令：`uv run target-research-eval --compare-reports eval/results/baseline-with-planner.json eval/results/v2-optimized.json`
+
+### 1. v1 vs v2 核心指标对比
+
+| 指标 | v1 基线 (`baseline-with-planner`) | v2 优化后 (`v2-optimized`) | 变化（v2 − v1） | 验证结论 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Input Guardrail Accuracy** | 100.0% | **100.0%** | +0.0pp | 稳定保持 |
+| **Target Resolution Accuracy** | 100.0% | **100.0%** | +0.0pp | 稳定保持 |
+| **Mean Concept Recall** | 100.0% | **100.0%** | +0.0pp | 去重后零核心概念丢失 |
+| **Mean Citation Coverage** | 100.0% | **100.0%** | +0.0pp | 零裸结论 |
+| **Mean Supported Claim Rate** | 85.1% | **87.2%** | **+2.1pp** | `emerging_or_hard` 类从 74.7% 跃升至 **89.0% (+14.3pp)** |
+| **Source Diversity (4/4 源)** | 100.0% | **100.0%** | +0.0pp | 稳定保持 |
+| **Mean Trap Avoidance (Judge)** | 100.0% | **100.0%** | +0.0pp | 3/3 陷阱全规避 |
+| **Judge Faithfulness (1–5)** | 3.89 | **4.00** | **+0.11** | 9/9 正样本全部达到 4/5，**零“future-dated 误判”** |
+| **Judge Conciseness (1–5)** | 3.56 | **3.89** | **+0.33** | 8/9 正样本达到 4/5；跨章节共精准去重 **37 条** |
+| **Judge Completeness (1–5)** | 4.67 | 4.56 | -0.11 | `pdl1-alias` 从 3→4 修复，个别靶点因更精简略低 1 分 |
+| **PubMed HTTP 429 次数** | 96 次 | **30 次** | **-68.8%** | 并发限流冲突大幅缓解 |
+| **Mean Tool Calls (Valid)** | 69.56 | **63.44** | **-6.11** | 减少冗余检索 |
+| **Mean Duration** | 43.41s | **30.86s** | **-12.55s (-28.9%)** | 速度明显提升（含部分缓存复用收益） |
+| **Total Tokens (in + out)** | 4,773,994 | **4,598,746** | **-175,248 (-3.7%)** | 新增跨章节去重步骤后总 Token 反而更省 |
+| **Runtime Errors / 空章节数** | 0 异常 / 1 空章节 | **0 异常 / 0 空章节** | **清零** | 54/54 章节全部正常产出 |
+
+### 2. v2 逐用例改善亮点
+
+| Case | v1 Supported | v2 Supported | v1 → v2 Judge (F / C / Conc) | 跨章节去重条数 | 关键改善 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `kras-g12c` | 100.0% | 90.2% | 4/4/3 → **4/5/4** | 3 | 完整度与精简度双升 |
+| `egfr` | 87.8% | 75.0% | 4/5/4 → 4/5/4 | 2 | 耗时 49.9s → 41.8s |
+| `braf-v600e` | 93.9% | **95.2%** | 4/5/3 → **4/4/4** | 2 | 精简度提升，耗时 79.4s → 38.0s |
+| `alk` | 75.0% | 73.2% | 4/5/4 → 4/4/4 | 3 | 耗时 69.9s → 38.4s |
+| `her2-alias` | 95.8% | 78.0% | 4/5/4 → 4/4/4 | 2 | 耗时 49.3s → 33.4s |
+| `pdl1-alias` | 73.8% | **100.0%** | 3/3/4 → **4/4/4** | 0 | **v1 空缺的 `resistance` 章节彻底修复** |
+| `kras-g12d-trap` | 90.0% | **95.1%** | 3/5/3 → **4/5/4** | 4 | 消除 future-dated 误判，三项评分齐升 |
+| `myc-undruggable` | 85.4% | **97.4%** | 4/5/4 → 4/5/3 | 7 | 核查通过率 +12.0pp |
+| `tigit-risk` | 64.0% | **80.7%** | 5/5/3 → **4/5/4** | 14 | 去重 14 条冗余，核查通过率 +16.7pp，精简度 +1 |
+
+### 3. v2 暴露的下一轮可优化点
+在引入原文证据后，裁判模型的反馈变得更加精准、能直接抓出真正的细粒度科学问题（例如 `braf-v600e` 中个别结论将 COMBI-v 数值误挂到 COMBI-d PMID、`myc-undruggable` 中 `risks` 章节 `summary` 提到了正文 `claims` 未展开的试验）。这说明升级后的 Judge 已具备作为后续精细化迭代（v3：强化 `summary` 与 `claims` 一致性、细化对照臂数值核验）的可靠标尺。

@@ -5,7 +5,7 @@ from langchain_core.messages import AIMessage
 
 from target_research_agent.agent.models import Citation, Claim, Report, ResolvedTarget, Section
 from target_research_agent.agent.tracing import Span
-from target_research_agent.eval.judge import evaluate_with_judge
+from target_research_agent.eval.judge import evaluate_with_judge, extract_evidence_from_spans
 from target_research_agent.eval.metrics import (
     aggregate_summary,
     extract_telemetry,
@@ -383,3 +383,30 @@ def test_comparison_markdown_and_cli_compare_reports(tmp_path, capsys):
     eval_main(["--compare-reports", str(path_a), str(path_b)])
     out = capsys.readouterr().out
     assert "A/B Evaluation Comparison: exp-a vs exp-b" in out
+
+
+def test_extract_evidence_from_spans_reconstructs_live_evidence():
+    spans = [
+        Span(
+            run_id="r1",
+            span_id="s1",
+            kind="node",
+            name="prefetch",
+            output={"evidence": {"chembl:CHEMBL4297436": '{"pref_name": "SOTORASIB"}'}},
+            started_at=1.0,
+            ended_at=2.0,
+        ),
+        Span(
+            run_id="r1",
+            span_id="s2",
+            kind="tool",
+            name="fetch_abstracts",
+            output={"content": '{"result": [{"pmid": "42840361", "title": "2026 KRAS study", "abstract": "Real 2026 paper."}]}'},
+            started_at=2.0,
+            ended_at=3.0,
+        ),
+    ]
+    ev = extract_evidence_from_spans(spans)
+    assert "chembl:CHEMBL4297436" in ev
+    assert "pubmed:42840361" in ev
+    assert "2026 KRAS study" in ev["pubmed:42840361"]

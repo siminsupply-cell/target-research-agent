@@ -1,109 +1,87 @@
-# Agent Design: OpenAI Agents SDK Ideas on LangGraph
+# Agent 架构设计：在 LangGraph 上落地 OpenAI Agents SDK 核心范式
 
-This project uses **LangGraph** as the agent framework, but follows the design of the
-[OpenAI Agents SDK](https://github.com/openai/openai-agents-python) (MIT) wherever it fits.
-We borrow ideas, not code. If code is ever copied, keep the MIT license notice.
+本项目使用 **LangGraph** 作为编排框架，但在 Agent 循环、护栏、生命周期 Hook、轨迹追踪与子图隔离上，吸收并重构了 [OpenAI Agents SDK](https://github.com/openai/openai-agents-python)（MIT）的工程设计思想（只借鉴设计，不拷贝代码）。
 
-Why not use the OpenAI Agents SDK directly: LangGraph gives us an explicit, fixed report flow,
-built-in checkpoints for resume-after-crash, and `interrupt()` for human review. The project
-runs in China on OpenAI-compatible domestic models (Qwen, DeepSeek, GLM, ...), which LangGraph
-supports without depending on OpenAI's Responses API or tracing backend.
+**为什么不直接使用 OpenAI Agents SDK？**
+- 靶点调研报告具有**固定的 6 章节模板**，LangGraph 能用显式状态图精确控制执行流程，并原生提供 SQLite Checkpointer（故障断点续跑）与 `interrupt()`（人工复核暂停与恢复）。
+- 项目需在国内稳定运行并支持 OpenAI 协议的国产大模型（DeepSeek、Qwen、GLM 等），不依赖 OpenAI Responses API 或海外闭源 Tracing 后端。
 
-Reference paths below are in `openai-agents-python/src/agents/`.
+---
 
-## Adopted ideas
+## 一、采纳的核心设计
 
-### 1. Runner loop with a turn limit
-- **OpenAI SDK**: `Runner.run()` (`run.py`) loops: model call -> tool calls -> feed results back
-  -> repeat until a final output or `max_turns` (`DEFAULT_MAX_TURNS = 10`, `run_config.py`).
-- **Here**: per report section, an `agent` node + `ToolNode` + a conditional edge back to
-  `agent`. Cap with LangGraph `recursion_limit`; on hitting it, mark the section
-  "needs human review" instead of failing the whole report.
+### 1. 带轮次上限的 Runner 循环（Runner loop + max_turns）
+- **原设计**：`Runner.run()` 循环执行 `模型推理 → 工具调用 → 回填结果`，直到输出终稿或触及 `max_turns`。
+- **本项目实现**（`agent/section_graph.py`）：每个报告章节是一个独立子图 `agent ↔ tools → finalize`。通过 `max_turns`（默认 6 轮）封顶；触及上限时自动丢弃未响应的末尾工具调用进入 `finalize`，并将该章节显式标记为 `needs_review (turn limit reached)`，不导致整份报告崩溃。
 
-### 2. Structured final output
-- **OpenAI SDK**: `Agent(output_type=SomePydanticModel)` validates the final answer
-  (`agent_output.py`).
-- **Here**: a Pydantic `Report` model with fixed sections (biology, cancer types, approved
-  drugs, pipeline, resistance, risks). Every `Claim` has `text`, `citations: list[Citation]`
-  (PMID / ChEMBL ID / NCT ID), and `status: supported | needs_review`. Validation failure
-  triggers one repair attempt, then `needs_review`.
+### 2. 结构化终稿输出与修复重试（Structured output）
+- **原设计**：用 Pydantic `output_type` 校验模型最终回答。
+- **本项目实现**（`agent/models.py`、`agent/section_graph.py`）：定义严格的 Pydantic `Report` / `Section` / `Claim` / `Citation` 模型。`finalize` 节点使用 provider-neutral 的工具调用绑定 `SectionDraft`（兼容国内中转服务，不强依赖 `tool_choice="required"`）。解析或校验失败时，将具体错误信息回传模型进行一次定向修复重试（同时显式提示所有检索工具已关闭）；若仍失败则降级为 `needs_review` 并保留错误说明。消息历史发送前经过 `sanitize_tool_messages()` 清洗，防止偶发 `tool_call_id` 不完整导致的 400 错误。
 
-### 3. Tool errors go back to the model
-- **OpenAI SDK**: `failure_error_function` (`tool.py`) turns a tool exception into a message the
-  model sees. The default hides details ("An error occurred while running the tool.").
-- **Here**: MCP tools raise `ToolError` with an **actionable** message (already done in
-  `mcp_servers/pubmed.py`, e.g. "PubMed unavailable after retries... continue without PubMed
-  evidence"). We expose the reason on purpose so the agent can adapt; never include secrets.
+### 3. 可行动的工具错误回传（Actionable tool errors）
+- **原设计**：将工具异常封装为消息返回给模型，而非直接中断进程。
+- **本项目实现**（`mcp_servers/*.py`、`agent/mcp_tools.py`）：4 个 MCP Server 共享 `_http.py` 韧性客户端（超时、限速、重试、SQLite 缓存）。上游持续失败或 404 时抛出带明确指引的 `ToolError`（例如 `"PubMed unavailable after retries... continue without PubMed evidence"`，严禁泄露密钥），经 LangChain `ToolException` 回传给模型，使其能改词重试或切换数据源继续调研。
 
-### 4. Guardrails
-- **OpenAI SDK**: `InputGuardrail` / `OutputGuardrail` (`guardrail.py`) run checks; a
-  `tripwire_triggered` result stops the run.
-- **Here**:
-  - **Input guardrail** node: is the input a real target/gene (resolve via Open Targets)? If not,
-    stop early with a clear message.
-  - **Output guardrail** node (the citation checker): for each claim, check the cited source
-    actually supports it. Unsupported -> `needs_review`, not a silent drop. This is the core of
-    the evaluation story.
+### 4. 双重护栏（Input / Output Guardrails）
+- **输入护栏（`input_guardrail`）**：通过 Open Targets `resolve_target` 校验用户输入是否为合法基因/靶点（支持带突变名如 `KRAS G12C` 自动回退解析基础基因 `KRAS`）。非法输入、空字符串或非靶点问句直接短路结束，返回 `status="rejected"`。
+- **输出护栏（`output_guardrail`）**：两道防幻觉引用核查：
+  1. 规则级（子图 `finalize`）：核对每条结论引用的 PMID / Ensembl / EFO / ChEMBL / NCT ID 是否真实出现在本次工具返回或预取底表中；
+  2. 语义级（父图 `output_guardrail`）：按 `source:id` 取出原始证据片段交由独立校验调用逐条核对。不支持或缺少原文的结论**绝不静默删除**，而是标记 `needs_review` 并附上中文原因。
 
-### 5. Lifecycle hooks
-- **OpenAI SDK**: `RunHooks` / `AgentHooks` (`lifecycle.py`): `on_llm_start/end`,
-  `on_tool_start/end`, `on_agent_start/end`.
-- **Here**: one wrapper around model calls and tool calls that records input, output, latency,
-  token usage, and errors. All logging goes through it; nodes never log on their own.
+### 5. 共享预取与并行子图（Prefetch + Sub-agents via Send）
+- **共享底表预取（`prefetch` 节点）**：在 `input_guardrail` 之后、规划之前，纯代码通过 `asyncio.gather` 一次性并发拉取 Open Targets、ChEMBL、ClinicalTrials.gov 的公共结构化底表（0 次 LLM 调用），既兜底核心结构化召回，又消除 6 个章节重复查基础工具的浪费。
+- **子图隔离与并行（`LangGraph Send`）**：每个报告章节在独立 `section_graph` 子图中并行运行，仅接收经 `build_section_prefetch()` 裁剪后的本章节相关底表切片；结束后仅向父图交回结构化 `Section` 与紧凑 `evidence` 片段，不透传原始多轮工具对话历史，保持上下文精简。
+- **跨章节去重（`assemble_report`）**：按计划顺序汇总所有并行章节后，执行一步轻量的 `DeduplicationPlan` 跨章节去重（只删冗余 `claim_key`，不改写正文和引用，每章保底至少 3 条）。
 
-### 6. Tracing (trace -> spans)
-- **OpenAI SDK**: `tracing/` - a trace per run, nested spans: `agent_span`, `generation_span`
-  (model call), `function_span` (tool call), `guardrail_span`, `mcp_tools_span`.
-- **Here**: a `trajectory` table (SQLite first): `run_id`, `span_id`, `parent_id`, `kind`
-  (`node | llm | tool | guardrail`), `name`, `input`, `output`, `started_at`, `ended_at`,
-  `tokens_in`, `tokens_out`, `cost`, `error`. Written by the hooks in #5. The frontend replays
-  a run from this table; bad cases are reproduced from it.
+### 6. 统一生命周期 Hook 与轨迹追踪（Hooks + Tracing）
+- **本项目实现**（`agent/tracing.py`）：通过 `TrajectoryCallbackHandler` 统一拦截所有图节点（`node`/`guardrail`）、模型调用（`llm`）和工具调用（`tool`），以嵌套 `trace → spans` 结构实时持久化到 SQLite（`trajectory` 表，记录输入、输出、耗时、输入/输出 Token、费用和错误）。
+- 业务节点自身不散落打日志；FastAPI 前端看板（`api/app.py`）、CLI `--trace` 和离线评测（`eval/`）全部直接消费这张轨迹表。
 
-### 7. Agents as tools (sub-agents)
-- **OpenAI SDK**: `agent.as_tool()` (`agent.py`) lets one agent call another as a tool and get
-  back only its final output.
-- **Here**: one **subgraph per report section**. The planner calls each subgraph; each returns
-  only its `Claim`s with citations, not its full message history. Keeps the main context small
-  and makes per-section evaluation possible.
+### 7. 持久化检查点与人工复核（Checkpointer + HITL）
+- **断点续跑**：父图绑定 `AsyncSqliteSaver`（后续可无缝切换 Postgres），每个节点及并行分支完成后持久化状态。运行中断后以同一 `thread_id` 重启即可从最后完成步骤恢复，已完成的并行章节不会重跑。
+- **人工复核**：开启 `human_in_the_loop=True` 且报告存在 `needs_review` 结论时，进入 `human_review` 节点并通过 LangGraph `interrupt()` 暂停；用户在 Web UI 对每条存疑结论选择 **通过 / 剔除 / 保留标记** 后，通过 `Command(resume=...)` 无需重启 MCP Server 直接恢复并产出终稿。
 
-### 8. Sessions / persisted state
-- **OpenAI SDK**: `memory/` - `Session`, `SQLiteSession` store conversation history.
-- **Here**: LangGraph checkpointer (`SqliteSaver`, later Postgres). State is saved after every
-  node, so an interrupted run resumes from the last finished step (JD: task recovery after
-  timeout / failure / interruption).
+---
 
-## Not adopted (and why)
+## 二、未采纳的设计及原因
 
-| OpenAI SDK feature | Decision | Reason |
-|---|---|---|
-| Handoffs (`handoffs/`) | Skip | Our flow is fixed by the report template; agents don't need to transfer control to each other. Sub-graphs (#7) cover delegation. |
-| Hosted tools, Responses API, OpenAI tracing backend | Skip | Not available / not appropriate for deployment in China. |
-| Realtime, voice, sandbox, computer use | Skip | Out of scope. |
-| Session compaction | Defer | Sub-graphs already keep context small. Revisit only if a section exceeds the model's context. |
+| OpenAI SDK 特性 | 决策 | 原因 |
+| :--- | :--- | :--- |
+| Handoffs（动态控制权移交） | 跳过 | 靶点报告流程由 6 章节模板固定，不需要 Agent 之间动态移交控制权；并行子图已覆盖任务委派。 |
+| Hosted tools / Responses API / OpenAI Tracing 后端 | 跳过 | 不适合国内多模型（DeepSeek/Qwen/GLM）自主部署场景。 |
+| Realtime / Voice / Computer Use | 跳过 | 超出生物医药文献与数据库调研范围。 |
+| Session Compaction（会话压缩） | 暂缓 | 共享预取 + 独立章节子图已经把单次上下文控制在安全范围内，仅在单章节超长时再引入。 |
 
-## Ideas from Claude Code (docs only; its agent loop is not open source)
+---
 
-| Idea | Here |
-|---|---|
-| Explicit todo list / planning | `plan` field in graph state; planner node fills it, each step is checked off. Enables the "with plan vs without plan" experiment. |
-| Human approval before risky actions | LangGraph `interrupt()` when a claim is `needs_review` in human-in-the-loop mode. |
+## 三、借鉴 Claude Code 的交互理念
 
-## Graph sketch
+| 理念 | 本项目落地方式 |
+| :--- | :--- |
+| 显式研究计划（Planning / Todo list） | 状态图中显式维护 `plan` 字段，由 `planner` 节点结合预取概览填写每章 `focus`，完成后逐项标为 `done`，并支持 `--no-planner` 消融实验验证其真实价值。 |
+| 风险动作前的人工确认 | 存在未通过引用核查的结论时，通过 LangGraph `interrupt()` 暂停交由人工审核确认。 |
 
-```
-input -> input_guardrail
-          -> prefetch (concurrent baseline fetch: Open Targets, ChEMBL, ClinicalTrials; 0 LLM calls)
-          -> planner (grounded in prefetched overview)
-          -> [parallel section subgraphs via Send: agent <-> tools]  (sliced baseline + deep search)
-          -> assemble_report (Pydantic Report, canonical plan order)
-          -> output_guardrail (citation check against prefetched + section evidence)
-          -> [interrupt for human review, optional]
-          -> final report
-hooks (#5) record every node / llm / tool call into the trajectory table (#6)
-checkpointer (#8) saves state after every node
+---
+
+## 四、状态图总览
+
+```text
+input
+  └─> input_guardrail（Open Targets 靶点校验；不合法则短路 END）
+        └─> prefetch（纯代码并发预取 Open Targets / ChEMBL / ClinicalTrials 底表；0 次 LLM 调用）
+              └─> planner（基于预取概览生成 6 章节非重叠研究计划）
+                    └─> [LangGraph Send 并行派发 6 个 section 子图：agent <-> tools -> finalize]
+                          └─> assemble_report（按计划保序组装 + 跨章节去重 DeduplicationPlan）
+                                └─> output_guardrail（对照预取 + 检索证据逐条语义核查引用）
+                                      └─> [可选 human_review：interrupt() 等待人工复核]
+                                            └─> END（最终 Pydantic Report）
+
+* TrajectoryCallbackHandler 全程记录嵌套 span 至 SQLite trajectory 表
+* AsyncSqliteSaver 在每个节点完成后保存检查点，支持故障断点续跑
 ```
 
-## Interview one-liner
-"I studied the OpenAI Agents SDK, re-implemented its runner loop, guardrails, hooks, and
-tracing as explicit LangGraph nodes, and skipped handoffs because my flow is fixed by the
-report template."
+---
+
+## 五、架构一句话总结
+
+> 本项目参考 OpenAI Agents SDK 的工程范式，在 LangGraph 上以显式状态图完整落地了带轮次上限的 Runner、输入/输出双护栏、共享底表预取 + 6 章节并行子图、统一轨迹追踪、SQLite 断点续跑与 `interrupt()` 人工复核；同时放弃了不适合固定报告模板的动态 Handoffs，并在国内多模型环境下完成了基于 12 条金标准评测集的 v1 → v2 闭环优化。

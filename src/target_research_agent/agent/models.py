@@ -104,6 +104,18 @@ class CitationCheckResult(BaseModel):
     verdicts: list[ClaimVerdict]
 
 
+class DeduplicationPlan(BaseModel):
+    """Cross-section deduplication decision identifying redundant claim keys to drop."""
+
+    drop_keys: list[str] = Field(
+        default_factory=list,
+        description="List of redundant claim_keys (e.g. 'risks:3') that duplicate another section",
+    )
+    rationale: str | None = Field(
+        default=None, description="Brief one-sentence explanation in Chinese"
+    )
+
+
 class Report(BaseModel):
     target: str
     resolved_target: ResolvedTarget | None = None

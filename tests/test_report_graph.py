@@ -691,3 +691,69 @@ def test_build_section_prefetch_slices_only_relevant_data():
     risk_ctx, risk_ids = build_section_prefetch("risks", prefetched)
     assert risk_ctx and "hepatotoxicity" in risk_ctx
     assert "31658955" in risk_ids["pubmed"]
+
+
+async def test_cross_section_deduplication_drops_redundant_claims_respecting_min_floor():
+    def _sec(name: str, count: int) -> Section:
+        return Section(
+            name=name,
+            claims=[
+                Claim(
+                    text=f"{name} finding {i}",
+                    citations=[Citation(source="pubmed", id="111")],
+                )
+                for i in range(count)
+            ],
+        )
+
+    class FixedSubgraph:
+        async def ainvoke(self, sub_input: dict[str, Any]) -> dict[str, Any]:
+            sec = sub_input["section"]
+            return {
+                "result": _sec(sec, 4 if sec == "risks" else 3),
+                "evidence": {"pubmed:111": "Evidence supporting findings."},
+            }
+
+    llm = ScriptedChatModel(
+        replies=[
+            # DeduplicationPlan asks to drop 2 claims in risks (4 -> min floor 3, so only 1 dropped!)
+            # and 1 claim in resistance (already at 3 -> protected, 0 dropped).
+            tool_call(
+                "DeduplicationPlan",
+                {
+                    "drop_keys": ["risks:2", "risks:3", "resistance:0"],
+                    "rationale": "Removed duplicate resistance claim from risks.",
+                },
+                "dedup-1",
+            ),
+            _verdict_call(
+                [
+                    {"claim_key": "resistance:0", "supported": True, "reason": "ok"},
+                    {"claim_key": "resistance:1", "supported": True, "reason": "ok"},
+                    {"claim_key": "resistance:2", "supported": True, "reason": "ok"},
+                    {"claim_key": "risks:0", "supported": True, "reason": "ok"},
+                    {"claim_key": "risks:1", "supported": True, "reason": "ok"},
+                    {"claim_key": "risks:2", "supported": True, "reason": "ok"},
+                ]
+            ),
+        ]
+    )
+    graph = build_report_graph(
+        llm,
+        _make_tools(),
+        use_planner=False,
+        deduplicate=True,
+        section_graph=FixedSubgraph(),
+    )
+    state = await graph.ainvoke(
+        initial_report_state("KRAS", sections=["resistance", "risks"])
+    )
+    report = parse_report(state)
+
+    assert len(report.sections[0].claims) == 3  # resistance protected at floor=3
+    assert len(report.sections[1].claims) == 3  # risks dropped risks:2, kept risks:3 to honor floor=3
+    assert [c.text for c in report.sections[1].claims] == [
+        "risks finding 0",
+        "risks finding 1",
+        "risks finding 3",
+    ]

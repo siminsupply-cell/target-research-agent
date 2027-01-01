@@ -3,11 +3,14 @@ import os
 
 import pytest
 from dotenv import load_dotenv
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 
 from target_research_agent.agent.models import Claim
-from target_research_agent.agent.section_graph import build_section_graph
+from target_research_agent.agent.section_graph import (
+    build_section_graph,
+    sanitize_tool_messages,
+)
 
 from .fake_llm import ScriptedChatModel, draft_call, tool_call
 
@@ -232,6 +235,52 @@ async def test_chembl_and_clinicaltrials_citation_and_evidence_extraction():
     assert "chembl:CHEMBL4297436" in evidence
     assert "chembl:CHEMBL2189121" in evidence
     assert "clinicaltrials:NCT04303780" in evidence
+
+
+async def test_finalize_recovers_after_misdirected_search_tool_call():
+    llm = ScriptedChatModel(
+        replies=[
+            tool_call("fetch_abstracts", {"pmids": ["111"]}, "c1"),
+            AIMessage(content="done"),
+            # Attempt 1 in finalize mistakenly tries to call fetch_abstracts again.
+            tool_call("fetch_abstracts", {"pmids": ["222"]}, "c2"),
+            # Attempt 2 succeeds after explicit repair prompt.
+            draft_call([CLAIM_111]),
+        ]
+    )
+    graph = build_section_graph(llm, [FETCH_TOOL])
+    result = (await graph.ainvoke(_state()))["result"]
+
+    assert result.status == "complete"
+    assert len(result.claims) == 1
+    assert result.claims[0].status == "supported"
+
+
+def test_sanitize_tool_messages_repairs_missing_responses_and_drops_orphans():
+    msgs = [
+        HumanMessage("start"),
+        ToolMessage(content="orphan", tool_call_id="ghost", name="fetch_abstracts"),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "fetch_abstracts", "args": {"pmids": ["1"]}, "id": "id-1", "type": "tool_call"},
+                {"name": "fetch_abstracts", "args": {"pmids": ["2"]}, "id": "id-2", "type": "tool_call"},
+            ],
+        ),
+        ToolMessage(content="ok-1", tool_call_id="id-1", name="fetch_abstracts"),
+        HumanMessage("continue"),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "fetch_abstracts", "args": {"pmids": ["3"]}, "id": "id-3", "type": "tool_call"}
+            ],
+        ),
+    ]
+    cleaned = sanitize_tool_messages(msgs)
+    tool_ids = [m.tool_call_id for m in cleaned if isinstance(m, ToolMessage)]
+    assert tool_ids == ["id-1", "id-2"]
+    # Trailing unanswered AIMessage dropped cleanly.
+    assert isinstance(cleaned[-1], HumanMessage)
 
 
 @pytest.mark.network
