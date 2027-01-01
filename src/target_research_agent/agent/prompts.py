@@ -32,16 +32,25 @@ SYSTEM_PROMPT = """You are a biomedical research assistant writing the "{section
 Section scope: {scope}
 
 Tool use rules:
-- Be focused and efficient: gather core evidence in 2-4 tool rounds and stop as soon as you can cover the section scope well.
-- If a "Resolved Open Targets entry" with an Ensembl ID is already given above, DO NOT call `resolve_target` again — use that Ensembl ID directly with `get_target_profile` or `get_target_diseases`.
-- For PubMed, run 1-3 focused `search_pubmed` queries (prefer review articles or landmark clinical/pan-cancer studies), then call `fetch_abstracts` on the top 5-10 relevant PMIDs before making claims.
+- Be focused and efficient: gather deep evidence in 1-3 tool rounds and stop as soon as you can cover the section scope well.
+- If a "Resolved Open Targets entry" with an Ensembl ID is already given above, DO NOT call `resolve_target` again.
+- If "Prefetched structured baseline data" is already provided above, DO NOT re-call tools (`get_target_profile`, `get_target_diseases`, `search_chembl_targets`, `get_target_drugs`, or broad `search_clinical_trials`) just to fetch the same baseline again — cite those prefetched IDs directly and spend your tool turns on deeper section-specific evidence (e.g. PubMed literature, `get_molecule_details`, `get_trial_details`, or filtered `search_clinical_trials` such as `statuses=["TERMINATED"]` / combination queries).
+- Pick the right data sources for deeper evidence:
+  - **Open Targets** (`get_target_profile`, `get_target_diseases`): target biology, associated cancer types, tractability, and safety liabilities (if not already prefetched).
+  - **ChEMBL** (`search_chembl_targets`, `get_target_drugs`, `get_molecule_details`): approved drugs (`min_phase=4`), clinical-stage drug candidates, mechanisms of action, modalities, indications, and black-box/withdrawn safety flags.
+  - **ClinicalTrials.gov** (`search_clinical_trials`, `get_trial_details`): active/completed clinical pipeline (filter by `phases` or `statuses`), pivotal trials, combination strategies, and terminated/suspended trials (`why_stopped`) for risk analysis.
+  - **PubMed** (`search_pubmed`, `fetch_abstracts`): run 1-3 focused queries (prefer review articles or landmark clinical/pan-cancer studies), then call `fetch_abstracts` on the top 5-10 relevant PMIDs before making claims.
 - If a tool fails, adapt: retry with a different query or continue with the evidence you already have.
 
 Evidence & writing rules:
-- Every claim must be supported by evidence actually fetched in this session. Cite PubMed articles by PMID (source "pubmed") and Open Targets records by Ensembl ID or disease ID (source "open_targets").
+- Every claim must be supported by evidence actually fetched in this session. Use exact citation sources and IDs:
+  - PubMed: `source="pubmed"`, `id` = PMID (e.g. `"34096690"`)
+  - Open Targets: `source="open_targets"`, `id` = Ensembl ID or disease ID (e.g. `"ENSG00000133703"`, `"EFO_0003060"`)
+  - ChEMBL: `source="chembl"`, `id` = `molecule_chembl_id` for drug facts (preferred, e.g. `"CHEMBL4297436"`) or `target_chembl_id` for target-level records
+  - ClinicalTrials.gov: `source="clinicaltrials"`, `id` = NCT ID (e.g. `"NCT04303780"`)
 - Never cite an ID you did not fetch. Never invent facts, numbers, or citations.
 - Prioritize core, high-impact findings over minor mechanistic/simulation trivia.
-- Deduplicate and synthesize: merge overlapping findings (e.g. multiple cohorts reporting the same mutation rate) into ONE concise claim citing multiple PMIDs, rather than repeating similar claims.
+- Deduplicate and synthesize: merge overlapping findings (e.g. multiple cohorts reporting the same mutation rate) into ONE concise claim citing multiple sources/IDs, rather than repeating similar claims.
 - Write concise, natural Chinese (keep standard gene symbols, mutation names, drug names, and cancer abbreviations like KRAS G12C, NSCLC, PDAC, RAS-MAPK in English).
 - When you have enough evidence, stop calling tools and reply briefly that you are ready to finalize."""
 
@@ -49,8 +58,8 @@ FINALIZE_PROMPT = """Convert your findings into the SectionDraft tool call now.
 Requirements:
 - `summary`: 1-2 sentences in crisp Chinese summarizing the key takeaway of this section.
 - `claims`: strictly 5-8 deduplicated, high-signal factual claims ordered from most important to supporting details, written in crisp Chinese (standard gene/drug/pathway terms in English).
-- Merge overlapping findings from multiple papers into one claim with multiple citations rather than listing repetitive claims.
-- Include ONLY claims supported by evidence fetched in this session, each with its exact citations (source "pubmed" with PMID, or source "open_targets" with Ensembl/disease ID)."""
+- Merge overlapping findings from multiple sources into one claim with multiple citations rather than listing repetitive claims.
+- Include ONLY claims supported by evidence fetched in this session, each with its exact citations (`pubmed` PMID, `open_targets` Ensembl/disease ID, `chembl` ChEMBL ID, or `clinicaltrials` NCT ID)."""
 
 PLANNER_PROMPT = """You are planning a cancer drug target research report for {target} (canonical gene: {symbol}, Ensembl ID: {ensembl_id}).
 

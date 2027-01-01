@@ -145,7 +145,15 @@ def _distill_steps(spans: list[Span]) -> list[dict[str, Any]]:
 
     top_spans = children_map.get(None, [])
     has_parent_graph = any(
-        s.name in ("input_guardrail", "planner", "run_section", "assemble_report", "output_guardrail")
+        s.name
+        in (
+            "input_guardrail",
+            "prefetch",
+            "planner",
+            "run_section",
+            "assemble_report",
+            "output_guardrail",
+        )
         for s in top_spans
     )
 
@@ -223,6 +231,35 @@ def _distill_steps(spans: list[Span]) -> list[dict[str, Any]]:
                     "error": s.error,
                 }
             )
+        elif s.name == "prefetch":
+            prefetched = out.get("prefetched") or {}
+            parts = []
+            if prefetched.get("profile") or prefetched.get("diseases"):
+                d_cnt = len((prefetched.get("diseases") or {}).get("diseases") or [])
+                parts.append(f"Open Targets（{d_cnt} 项关联疾病）" if d_cnt else "Open Targets")
+            if drugs := prefetched.get("chembl_drugs"):
+                parts.append(f"ChEMBL（{len(drugs.get('drugs') or [])} 个药物）")
+            if trials := prefetched.get("trials"):
+                parts.append(f"ClinicalTrials（{len(trials.get('studies') or [])} 项试验）")
+            if parts:
+                summary = "共享底表预取完成：" + " · ".join(parts)
+            elif s.ended_at is None:
+                summary = "正在并发预取基础底表…"
+            else:
+                summary = f"预取完成（{len(tools)} 次并发检索）" if tools else "跳过预取（无可用基础工具）"
+            steps.append(
+                {
+                    "id": s.span_id,
+                    "kind": "node",
+                    "name": s.name,
+                    "title": "共享数据预取",
+                    "status": status,
+                    "duration_s": dur,
+                    "summary": summary,
+                    "tools": tools,
+                    "error": s.error,
+                }
+            )
         elif s.name == "planner":
             plan = out.get("plan") or []
             names = [SECTION_LABELS.get(p.get("section", ""), p.get("section", "")) for p in plan]
@@ -251,11 +288,13 @@ def _distill_steps(spans: list[Span]) -> list[dict[str, Any]]:
         elif s.name == "run_section":
             sec_name = ""
             claims_count = None
+            if isinstance(inp.get("section_step"), dict) and inp["section_step"].get("section"):
+                sec_name = str(inp["section_step"]["section"])
             if sections := out.get("sections"):
                 last_sec = sections[-1]
-                sec_name = str(last_sec.get("name", ""))
+                sec_name = str(last_sec.get("name", "")) or sec_name
                 claims_count = len(last_sec.get("claims") or [])
-            elif isinstance(inp.get("plan"), list):
+            elif not sec_name and isinstance(inp.get("plan"), list):
                 idx = int(inp.get("current_index") or 0)
                 if 0 <= idx < len(inp["plan"]):
                     sec_name = str(inp["plan"][idx].get("section", ""))

@@ -153,6 +153,87 @@ async def test_open_targets_citation_check():
     assert result.claims[1].status == "needs_review"
 
 
+async def test_chembl_and_clinicaltrials_citation_and_evidence_extraction():
+    def get_target_drugs(target_chembl_id: str) -> str:
+        return json.dumps(
+            {
+                "target_chembl_id": target_chembl_id,
+                "total_count": 1,
+                "drugs": [
+                    {
+                        "molecule_chembl_id": "CHEMBL4297436",
+                        "pref_name": "SOTORASIB",
+                        "max_phase": 4,
+                        "first_approval": 2021,
+                    }
+                ],
+            }
+        )
+
+    def search_clinical_trials(query: str) -> str:
+        return json.dumps(
+            {
+                "query": query,
+                "total_count": 1,
+                "studies": [
+                    {
+                        "nct_id": "NCT04303780",
+                        "title": "CodeBreaK 200",
+                        "phases": ["PHASE3"],
+                        "status": "ACTIVE_NOT_RECRUITING",
+                    }
+                ],
+            }
+        )
+
+    tools = [
+        StructuredTool.from_function(
+            get_target_drugs, name="get_target_drugs", description="Fetch ChEMBL drugs"
+        ),
+        StructuredTool.from_function(
+            search_clinical_trials,
+            name="search_clinical_trials",
+            description="Search ClinicalTrials.gov",
+        ),
+    ]
+    llm = ScriptedChatModel(
+        replies=[
+            tool_call("get_target_drugs", {"target_chembl_id": "CHEMBL2189121"}, "c1"),
+            tool_call("search_clinical_trials", {"query": "KRAS G12C"}, "c2"),
+            AIMessage(content="done"),
+            draft_call(
+                [
+                    {
+                        "text": "Sotorasib is an approved KRAS G12C inhibitor.",
+                        "citations": [{"source": "chembl", "id": "CHEMBL4297436"}],
+                    },
+                    {
+                        "text": "CodeBreaK 200 is a Phase 3 trial for KRAS G12C NSCLC.",
+                        "citations": [{"source": "clinicaltrials", "id": "NCT04303780"}],
+                    },
+                    {
+                        "text": "Hallucinated trial claim.",
+                        "citations": [{"source": "clinicaltrials", "id": "NCT99999999"}],
+                    },
+                ]
+            ),
+        ]
+    )
+    graph = build_section_graph(llm, tools)
+    state = await graph.ainvoke(
+        {"target": "KRAS G12C", "section": "approved_drugs", "messages": [], "turns": 0}
+    )
+    result = state["result"]
+    evidence = state["evidence"]
+
+    assert result.claims[0].status == "supported"
+    assert result.claims[1].status == "supported"
+    assert result.claims[2].status == "needs_review"
+    assert "chembl:CHEMBL4297436" in evidence
+    assert "chembl:CHEMBL2189121" in evidence
+    assert "clinicaltrials:NCT04303780" in evidence
+
+
 @pytest.mark.network
 async def test_research_section_real():
     load_dotenv()

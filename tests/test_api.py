@@ -93,12 +93,13 @@ async def test_api_serves_ui_and_distilled_run(tmp_path):
         assert detail["status"] == "complete"
         assert [s["name"] for s in detail["steps"]] == [
             "input_guardrail",
+            "prefetch",
             "planner",
             "biology",
             "assemble_report",
             "output_guardrail",
         ]
-        bio_step = detail["steps"][2]
+        bio_step = detail["steps"][3]
         assert len(bio_step["tools"]) == 1
         assert bio_step["tools"][0]["name"] == "fetch_abstracts"
         assert detail["report"]["sections"][0]["claims"][0]["text"] == "KRAS is a GTPase."

@@ -25,6 +25,8 @@ class SectionState(TypedDict):
     result: NotRequired[Section | None]
     plan_focus: NotRequired[str | None]
     resolved_target: NotRequired[dict[str, Any] | None]
+    prefetched_context: NotRequired[str | None]
+    prefetched_ids: NotRequired[dict[str, list[str]] | None]
     evidence: NotRequired[dict[str, str]]
 
 
@@ -40,6 +42,13 @@ def _system_message(state: SectionState) -> SystemMessage:
         scope = (
             f"{scope}\nResolved Open Targets entry: {symbol} ({ensembl_id})"
             + (f" - {name}" if name else "")
+        ).strip()
+    if prefetched := state.get("prefetched_context"):
+        scope = (
+            f"{scope}\n\nPrefetched structured baseline data for this section "
+            "(already fetched — DO NOT re-call tools just to refetch this same baseline; "
+            "cite these IDs directly and spend your tool turns on deeper section-specific evidence):\n"
+            f"{prefetched}"
         ).strip()
     return SystemMessage(
         SYSTEM_PROMPT.format(
@@ -62,9 +71,34 @@ def _collect_field(node: Any, keys: set[str], out: set[str]) -> None:
             _collect_field(item, keys, out)
 
 
-def _fetched_ids(messages: list) -> dict[str, set[str]]:
-    """Evidence IDs returned by tool calls in this session, grouped by citation source."""
-    fetched: dict[str, set[str]] = {"pubmed": set(), "open_targets": set()}
+def collect_ids_from_payload(
+    tool_name: str, payload: Any, fetched: dict[str, set[str]]
+) -> None:
+    """Collect valid citation IDs from one parsed tool payload into `fetched`."""
+    if tool_name == "fetch_abstracts":
+        _collect_field(payload, {"pmid"}, fetched["pubmed"])
+    elif tool_name in ("resolve_target", "get_target_profile", "get_target_diseases"):
+        _collect_field(payload, {"ensembl_id", "disease_id"}, fetched["open_targets"])
+        _collect_field(payload, {"literature"}, fetched["pubmed"])
+    elif tool_name in ("search_chembl_targets", "get_target_drugs", "get_molecule_details"):
+        _collect_field(payload, {"target_chembl_id", "molecule_chembl_id"}, fetched["chembl"])
+    elif tool_name in ("search_clinical_trials", "get_trial_details"):
+        _collect_field(payload, {"nct_id"}, fetched["clinicaltrials"])
+
+
+def _fetched_ids(
+    messages: list, prefetched_ids: dict[str, list[str]] | None = None
+) -> dict[str, set[str]]:
+    """Evidence IDs returned by tool calls (or prefetched) in this session, grouped by source."""
+    fetched: dict[str, set[str]] = {
+        "pubmed": set(),
+        "open_targets": set(),
+        "chembl": set(),
+        "clinicaltrials": set(),
+    }
+    for src, ids in (prefetched_ids or {}).items():
+        if src in fetched:
+            fetched[src].update(str(i) for i in ids)
     for msg in messages:
         if not isinstance(msg, ToolMessage):
             continue
@@ -72,12 +106,97 @@ def _fetched_ids(messages: list) -> dict[str, set[str]]:
             payload = json.loads(msg.content)
         except (json.JSONDecodeError, TypeError):
             continue
-        if msg.name == "fetch_abstracts":
-            _collect_field(payload, {"pmid"}, fetched["pubmed"])
-        elif msg.name in ("resolve_target", "get_target_profile", "get_target_diseases"):
-            _collect_field(payload, {"ensembl_id", "disease_id"}, fetched["open_targets"])
-            _collect_field(payload, {"literature"}, fetched["pubmed"])
+        collect_ids_from_payload(str(msg.name or ""), payload, fetched)
     return fetched
+
+
+def merge_evidence_snippet(
+    evidence: dict[str, str], key: str, snippet: str, cap: int = 3500
+) -> None:
+    if key not in evidence:
+        evidence[key] = snippet[:cap]
+    elif snippet not in evidence[key]:
+        evidence[key] = (evidence[key] + "\n" + snippet)[:cap]
+
+
+def extract_evidence_from_payload(
+    tool_name: str, payload: Any, evidence: dict[str, str]
+) -> None:
+    """Extract compact {source:id -> snippet} entries from one parsed tool payload."""
+    if tool_name == "fetch_abstracts":
+        items = payload.get("result", payload) if isinstance(payload, dict) else payload
+        if isinstance(items, list):
+            for art in items:
+                if isinstance(art, dict) and art.get("pmid"):
+                    pmid = str(art["pmid"])
+                    title = art.get("title", "")
+                    abstract = art.get("abstract", "")
+                    evidence[f"pubmed:{pmid}"] = f"{title}\n{abstract}".strip()[:2000]
+    elif tool_name in ("resolve_target", "get_target_profile", "get_target_diseases"):
+        if not isinstance(payload, dict):
+            return
+        if ensembl_id := payload.get("ensembl_id"):
+            merge_evidence_snippet(
+                evidence,
+                f"open_targets:{ensembl_id}",
+                json.dumps(payload, ensure_ascii=False)[:2000],
+            )
+        for hit in payload.get("hits") or []:
+            if isinstance(hit, dict) and hit.get("ensembl_id"):
+                key = f"open_targets:{hit['ensembl_id']}"
+                evidence.setdefault(key, json.dumps(hit, ensure_ascii=False)[:1000])
+        for disease in payload.get("diseases") or []:
+            if isinstance(disease, dict) and disease.get("disease_id"):
+                key = f"open_targets:{disease['disease_id']}"
+                evidence[key] = json.dumps(disease, ensure_ascii=False)[:1000]
+        for liab in payload.get("safety_liabilities") or []:
+            if isinstance(liab, dict) and liab.get("literature"):
+                evidence.setdefault(
+                    f"pubmed:{liab['literature']}",
+                    json.dumps(liab, ensure_ascii=False)[:1000],
+                )
+    elif tool_name in ("search_chembl_targets", "get_target_drugs", "get_molecule_details"):
+        if not isinstance(payload, dict):
+            return
+        for target in payload.get("targets") or []:
+            if isinstance(target, dict) and target.get("target_chembl_id"):
+                key = f"chembl:{target['target_chembl_id']}"
+                evidence.setdefault(key, json.dumps(target, ensure_ascii=False)[:1000])
+        if tid := payload.get("target_chembl_id"):
+            merge_evidence_snippet(
+                evidence,
+                f"chembl:{tid}",
+                json.dumps(payload, ensure_ascii=False)[:2500],
+            )
+        for drug in payload.get("drugs") or []:
+            if isinstance(drug, dict) and drug.get("molecule_chembl_id"):
+                merge_evidence_snippet(
+                    evidence,
+                    f"chembl:{drug['molecule_chembl_id']}",
+                    json.dumps(drug, ensure_ascii=False)[:1500],
+                )
+        if mid := payload.get("molecule_chembl_id"):
+            merge_evidence_snippet(
+                evidence,
+                f"chembl:{mid}",
+                json.dumps(payload, ensure_ascii=False)[:2500],
+            )
+    elif tool_name in ("search_clinical_trials", "get_trial_details"):
+        if not isinstance(payload, dict):
+            return
+        for study in payload.get("studies") or []:
+            if isinstance(study, dict) and study.get("nct_id"):
+                merge_evidence_snippet(
+                    evidence,
+                    f"clinicaltrials:{study['nct_id']}",
+                    json.dumps(study, ensure_ascii=False)[:1500],
+                )
+        if nct_id := payload.get("nct_id"):
+            merge_evidence_snippet(
+                evidence,
+                f"clinicaltrials:{nct_id}",
+                json.dumps(payload, ensure_ascii=False)[:2500],
+            )
 
 
 def _extract_evidence_map(messages: list) -> dict[str, str]:
@@ -90,40 +209,7 @@ def _extract_evidence_map(messages: list) -> dict[str, str]:
             payload = json.loads(msg.content)
         except (json.JSONDecodeError, TypeError):
             continue
-
-        if msg.name == "fetch_abstracts":
-            items = payload.get("result", payload) if isinstance(payload, dict) else payload
-            if isinstance(items, list):
-                for art in items:
-                    if isinstance(art, dict) and art.get("pmid"):
-                        pmid = str(art["pmid"])
-                        title = art.get("title", "")
-                        abstract = art.get("abstract", "")
-                        evidence[f"pubmed:{pmid}"] = f"{title}\n{abstract}".strip()[:2000]
-        elif msg.name in ("resolve_target", "get_target_profile", "get_target_diseases"):
-            if not isinstance(payload, dict):
-                continue
-            if ensembl_id := payload.get("ensembl_id"):
-                key = f"open_targets:{ensembl_id}"
-                snippet = json.dumps(payload, ensure_ascii=False)[:2000]
-                if key not in evidence:
-                    evidence[key] = snippet
-                elif snippet not in evidence[key]:
-                    evidence[key] = (evidence[key] + "\n" + snippet)[:3500]
-            for hit in payload.get("hits") or []:
-                if isinstance(hit, dict) and hit.get("ensembl_id"):
-                    key = f"open_targets:{hit['ensembl_id']}"
-                    evidence.setdefault(key, json.dumps(hit, ensure_ascii=False)[:1000])
-            for disease in payload.get("diseases") or []:
-                if isinstance(disease, dict) and disease.get("disease_id"):
-                    key = f"open_targets:{disease['disease_id']}"
-                    evidence[key] = json.dumps(disease, ensure_ascii=False)[:1000]
-            for liab in payload.get("safety_liabilities") or []:
-                if isinstance(liab, dict) and liab.get("literature"):
-                    evidence.setdefault(
-                        f"pubmed:{liab['literature']}",
-                        json.dumps(liab, ensure_ascii=False)[:1000],
-                    )
+        extract_evidence_from_payload(str(msg.name or ""), payload, evidence)
     return evidence
 
 
@@ -197,7 +283,7 @@ def build_section_graph(
                 "evidence": evidence,
             }
 
-        fetched = _fetched_ids(state["messages"])
+        fetched = _fetched_ids(state["messages"], state.get("prefetched_ids"))
         claims = []
         for claim in draft.claims:
             unfetched = [

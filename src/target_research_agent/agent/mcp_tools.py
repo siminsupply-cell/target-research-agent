@@ -35,6 +35,34 @@ def open_targets_server_params() -> StdioServerParameters:
     )
 
 
+def chembl_server_params() -> StdioServerParameters:
+    """Stdio parameters to launch the ChEMBL MCP server as a subprocess."""
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "target_research_agent.mcp_servers.chembl"],
+        env=_subprocess_env("CACHE_DIR"),
+    )
+
+
+def clinicaltrials_server_params() -> StdioServerParameters:
+    """Stdio parameters to launch the ClinicalTrials.gov MCP server as a subprocess."""
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "target_research_agent.mcp_servers.clinicaltrials"],
+        env=_subprocess_env("CACHE_DIR"),
+    )
+
+
+def all_server_params() -> tuple[StdioServerParameters, ...]:
+    """Stdio parameters for all four research data source MCP servers."""
+    return (
+        pubmed_server_params(),
+        open_targets_server_params(),
+        chembl_server_params(),
+        clinicaltrials_server_params(),
+    )
+
+
 def _result_text(result: CallToolResult) -> str:
     if result.structured_content is not None:
         return json.dumps(result.structured_content, default=str)

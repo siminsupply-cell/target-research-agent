@@ -4,6 +4,13 @@ Give the agent a cancer target (e.g. KRAS G12C). It queries PubMed, Open Targets
 
 > Work in progress.
 
+## Docs
+
+- [docs/agent-design.md](docs/agent-design.md) — LangGraph architecture, guardrails, tracing, and checkpointing
+- [docs/data-sources.md](docs/data-sources.md) — Four external data sources, tool routing, recall safeguards, context compression, and citation verification
+- [docs/evaluation.md](docs/evaluation.md) — Gold evaluation dataset, 3-tier metrics, LLM-as-a-Judge, and A/B experiments
+- [docs/eval-results.md](docs/eval-results.md) — 12-case benchmark results, Planner A/B ablation, and error analysis
+
 ## Layout
 
 ```
@@ -23,10 +30,13 @@ uv sync
 uv run pytest
 uv run ruff check .
 
-# run the PubMed MCP server (stdio)
+# run individual MCP servers (stdio)
 uv run pubmed-mcp
+uv run open-targets-mcp
+uv run chembl-mcp
+uv run clinicaltrials-mcp
 
-# integration tests that hit the real NCBI API
+# integration tests that hit real external APIs
 uv run pytest -m network
 ```
 

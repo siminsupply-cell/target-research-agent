@@ -11,7 +11,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
 from .llm import make_llm
-from .mcp_tools import mcp_tools, open_targets_server_params, pubmed_server_params
+from .mcp_tools import all_server_params, mcp_tools
 from .models import Report, Section, SectionName
 from .report_graph import build_report_graph, initial_report_state, parse_report
 from .section_graph import build_section_graph
@@ -37,7 +37,7 @@ async def research_section(
     store_cm = nullcontext(store) if store is not None else TrajectoryStore()
     with store_cm as active_store:
         tracer = TrajectoryCallbackHandler(active_store, run_id=run_id)
-        async with mcp_tools(pubmed_server_params(), open_targets_server_params()) as tools:
+        async with mcp_tools(*all_server_params()) as tools:
             graph = build_section_graph(llm, tools)
             state = await graph.ainvoke(
                 {"target": target, "section": section, "messages": [], "turns": 0},
@@ -71,7 +71,7 @@ async def research_target(
         tracer = TrajectoryCallbackHandler(active_store, run_id=run_id or tid)
         async with (
             AsyncSqliteSaver.from_conn_string(str(ckpt_path)) as checkpointer,
-            mcp_tools(pubmed_server_params(), open_targets_server_params()) as tools,
+            mcp_tools(*all_server_params()) as tools,
         ):
             graph = build_report_graph(
                 llm,

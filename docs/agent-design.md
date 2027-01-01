@@ -91,10 +91,12 @@ Reference paths below are in `openai-agents-python/src/agents/`.
 ## Graph sketch
 
 ```
-input -> input_guardrail -> planner
-          -> [section subgraphs: agent <-> tools]  (one per report section)
-          -> assemble_report (Pydantic Report)
-          -> output_guardrail (citation check)
+input -> input_guardrail
+          -> prefetch (concurrent baseline fetch: Open Targets, ChEMBL, ClinicalTrials; 0 LLM calls)
+          -> planner (grounded in prefetched overview)
+          -> [parallel section subgraphs via Send: agent <-> tools]  (sliced baseline + deep search)
+          -> assemble_report (Pydantic Report, canonical plan order)
+          -> output_guardrail (citation check against prefetched + section evidence)
           -> [interrupt for human review, optional]
           -> final report
 hooks (#5) record every node / llm / tool call into the trajectory table (#6)

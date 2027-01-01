@@ -1,7 +1,8 @@
-"""Parent LangGraph report workflow: guardrails, planner, section subgraphs, human review."""
+"""Parent LangGraph report workflow: guardrails, shared prefetch, planner, parallel sections, HITL."""
 
+import asyncio
 import json
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models import BaseChatModel
@@ -10,7 +11,7 @@ from langchain_core.output_parsers.openai_tools import PydanticToolsParser
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, StateGraph
-from langgraph.types import interrupt
+from langgraph.types import Send, interrupt
 from pydantic import ValidationError
 
 from .models import (
@@ -24,7 +25,57 @@ from .models import (
     SectionName,
 )
 from .prompts import OUTPUT_GUARDRAIL_PROMPT, PLANNER_PROMPT, SECTION_SCOPES
-from .section_graph import build_section_graph
+from .section_graph import (
+    build_section_graph,
+    collect_ids_from_payload,
+    extract_evidence_from_payload,
+    merge_evidence_snippet,
+)
+
+
+def _merge_sections(
+    existing: list[dict[str, Any]], update: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    if not update:
+        return list(existing or [])
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for sec in existing or []:
+        name = str(sec["name"])
+        merged[name] = sec
+        order.append(name)
+    for sec in update:
+        name = str(sec["name"])
+        if name not in merged:
+            order.append(name)
+        merged[name] = sec
+    return [merged[name] for name in order]
+
+
+def _merge_plan(
+    existing: list[dict[str, Any]], update: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    if not update:
+        return list(existing or [])
+    if not existing:
+        return list(update)
+    by_sec: dict[str, dict[str, Any]] = {str(s["section"]): dict(s) for s in existing}
+    order = [str(s["section"]) for s in existing]
+    for step in update:
+        sec = str(step["section"])
+        if sec in by_sec:
+            by_sec[sec].update(step)
+        else:
+            by_sec[sec] = dict(step)
+            order.append(sec)
+    return [by_sec[sec] for sec in order]
+
+
+def _merge_evidence(existing: dict[str, str], update: dict[str, str]) -> dict[str, str]:
+    merged = dict(existing or {})
+    for k, v in (update or {}).items():
+        merge_evidence_snippet(merged, k, v)
+    return merged
 
 
 class ReportState(TypedDict):
@@ -34,11 +85,20 @@ class ReportState(TypedDict):
     sections_to_run: list[SectionName]
     resolved_target: dict[str, Any] | None
     rejection_reason: str | None
-    plan: list[dict[str, Any]]
-    current_index: int
-    sections: list[dict[str, Any]]
-    evidence: dict[str, str]
+    prefetched: dict[str, Any]
+    plan: Annotated[list[dict[str, Any]], _merge_plan]
+    sections: Annotated[list[dict[str, Any]], _merge_sections]
+    evidence: Annotated[dict[str, str], _merge_evidence]
     report: dict[str, Any] | None
+
+
+class SectionTaskState(TypedDict):
+    """Payload dispatched to each parallel `run_section` branch via LangGraph Send."""
+
+    target: str
+    resolved_target: dict[str, Any] | None
+    prefetched: dict[str, Any]
+    section_step: dict[str, Any]
 
 
 def initial_report_state(
@@ -49,8 +109,8 @@ def initial_report_state(
         "sections_to_run": list(sections) if sections is not None else list(ALL_SECTIONS),
         "resolved_target": None,
         "rejection_reason": None,
+        "prefetched": {},
         "plan": [],
-        "current_index": 0,
         "sections": [],
         "evidence": {},
         "report": None,
@@ -97,6 +157,219 @@ async def _call_resolve_tool(tool: BaseTool, query: str) -> tuple[list[dict[str,
     return list(data.get("hits") or []), None
 
 
+async def _safe_invoke_json(tool: BaseTool, args: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        raw = await tool.ainvoke(args)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _summarize_prefetch(prefetched: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if diseases := prefetched.get("diseases"):
+        top = [d.get("disease_name") for d in (diseases.get("diseases") or [])[:4] if d.get("disease_name")]
+        count = diseases.get("total_count", len(diseases.get("diseases") or []))
+        parts.append(f"Open Targets associated diseases: {count} total (top: {', '.join(top)})")
+    if drugs := prefetched.get("chembl_drugs"):
+        drug_list = drugs.get("drugs") or []
+        approved = [
+            d.get("pref_name") or d.get("molecule_chembl_id")
+            for d in drug_list
+            if (d.get("max_phase") or 0) >= 4
+        ]
+        clinical = [d for d in drug_list if d.get("max_phase") is not None and d["max_phase"] < 4]
+        parts.append(
+            f"ChEMBL drugs: {len(approved)} approved ({', '.join(approved[:6]) or 'none'}), "
+            f"{len(clinical)} clinical-stage candidates"
+        )
+    if trials := prefetched.get("trials"):
+        total = trials.get("total_count", len(trials.get("studies") or []))
+        parts.append(f"ClinicalTrials.gov: {total} matching studies found")
+    return "\n".join(parts)
+
+
+def build_section_prefetch(
+    section: SectionName, prefetched: dict[str, Any]
+) -> tuple[str | None, dict[str, list[str]]]:
+    """Slice shared prefetched data to only what `section` needs, plus its valid citation IDs."""
+    if not prefetched:
+        return None, {}
+
+    fetched: dict[str, set[str]] = {
+        "pubmed": set(),
+        "open_targets": set(),
+        "chembl": set(),
+        "clinicaltrials": set(),
+    }
+    blocks: list[str] = []
+
+    profile = prefetched.get("profile")
+    diseases = prefetched.get("diseases")
+    chembl_drugs = prefetched.get("chembl_drugs")
+    trials = prefetched.get("trials")
+
+    if section == "biology" and isinstance(profile, dict):
+        slice_data = {
+            "ensembl_id": profile.get("ensembl_id"),
+            "symbol": profile.get("symbol"),
+            "name": profile.get("name"),
+            "biotype": profile.get("biotype"),
+            "function_descriptions": profile.get("function_descriptions") or [],
+            "tractability": profile.get("tractability") or {},
+        }
+        collect_ids_from_payload("get_target_profile", slice_data, fetched)
+        blocks.append("Open Targets profile:\n" + json.dumps(slice_data, ensure_ascii=False))
+
+    elif section == "cancer_types" and isinstance(diseases, dict):
+        slice_data = {
+            "ensembl_id": diseases.get("ensembl_id"),
+            "symbol": diseases.get("symbol"),
+            "total_count": diseases.get("total_count"),
+            "diseases": (diseases.get("diseases") or [])[:15],
+        }
+        collect_ids_from_payload("get_target_diseases", slice_data, fetched)
+        blocks.append(
+            "Open Targets associated diseases:\n" + json.dumps(slice_data, ensure_ascii=False)
+        )
+
+    elif section == "approved_drugs":
+        if isinstance(chembl_drugs, dict):
+            approved = [
+                d
+                for d in (chembl_drugs.get("drugs") or [])
+                if d.get("max_phase") is not None and d["max_phase"] >= 4
+            ]
+            slice_data = {
+                "target_chembl_id": chembl_drugs.get("target_chembl_id"),
+                "approved_count": len(approved),
+                "approved_drugs": approved,
+            }
+            collect_ids_from_payload("get_target_drugs", slice_data, fetched)
+            blocks.append(
+                "ChEMBL approved drugs (max_phase=4):\n" + json.dumps(slice_data, ensure_ascii=False)
+            )
+        if isinstance(trials, dict):
+            late_phase = [
+                s
+                for s in (trials.get("studies") or [])
+                if any(p in ("PHASE3", "PHASE4") for p in (s.get("phases") or []))
+            ][:8]
+            if late_phase:
+                slice_trials = {"studies": late_phase}
+                collect_ids_from_payload("search_clinical_trials", slice_trials, fetched)
+                blocks.append(
+                    "ClinicalTrials.gov Phase 3/4 studies:\n"
+                    + json.dumps(slice_trials, ensure_ascii=False)
+                )
+
+    elif section == "pipeline":
+        if isinstance(chembl_drugs, dict):
+            investigational = [
+                d
+                for d in (chembl_drugs.get("drugs") or [])
+                if d.get("max_phase") is None or d["max_phase"] < 4
+            ][:15]
+            slice_data = {
+                "target_chembl_id": chembl_drugs.get("target_chembl_id"),
+                "investigational_drugs": investigational,
+            }
+            collect_ids_from_payload("get_target_drugs", slice_data, fetched)
+            blocks.append(
+                "ChEMBL investigational/clinical candidates:\n"
+                + json.dumps(slice_data, ensure_ascii=False)
+            )
+        if isinstance(trials, dict):
+            slice_trials = {
+                "query": trials.get("query"),
+                "total_count": trials.get("total_count"),
+                "studies": (trials.get("studies") or [])[:15],
+            }
+            collect_ids_from_payload("search_clinical_trials", slice_trials, fetched)
+            blocks.append(
+                "ClinicalTrials.gov studies overview:\n"
+                + json.dumps(slice_trials, ensure_ascii=False)
+            )
+
+    elif section == "resistance":
+        if isinstance(chembl_drugs, dict) and chembl_drugs.get("drugs"):
+            brief_drugs = [
+                {
+                    "molecule_chembl_id": d.get("molecule_chembl_id"),
+                    "pref_name": d.get("pref_name"),
+                    "max_phase": d.get("max_phase"),
+                    "mechanism_of_action": d.get("mechanism_of_action"),
+                }
+                for d in (chembl_drugs.get("drugs") or [])[:10]
+            ]
+            slice_data = {
+                "target_chembl_id": chembl_drugs.get("target_chembl_id"),
+                "known_drugs": brief_drugs,
+            }
+            collect_ids_from_payload("get_target_drugs", slice_data, fetched)
+            blocks.append(
+                "Known ChEMBL drugs for this target (use to focus resistance & combination queries):\n"
+                + json.dumps(slice_data, ensure_ascii=False)
+            )
+
+    elif section == "risks":
+        if isinstance(profile, dict):
+            slice_profile = {
+                "ensembl_id": profile.get("ensembl_id"),
+                "symbol": profile.get("symbol"),
+                "tractability": profile.get("tractability") or {},
+                "safety_liabilities": profile.get("safety_liabilities") or [],
+            }
+            collect_ids_from_payload("get_target_profile", slice_profile, fetched)
+            blocks.append(
+                "Open Targets tractability & safety liabilities:\n"
+                + json.dumps(slice_profile, ensure_ascii=False)
+            )
+        if isinstance(chembl_drugs, dict):
+            flagged = [
+                {
+                    "molecule_chembl_id": d.get("molecule_chembl_id"),
+                    "pref_name": d.get("pref_name"),
+                    "black_box_warning": d.get("black_box_warning"),
+                    "withdrawn_flag": d.get("withdrawn_flag"),
+                }
+                for d in (chembl_drugs.get("drugs") or [])
+                if d.get("black_box_warning") or d.get("withdrawn_flag")
+            ]
+            slice_drugs = {
+                "target_chembl_id": chembl_drugs.get("target_chembl_id"),
+                "total_drugs": chembl_drugs.get("total_count", 0),
+                "flagged_safety_drugs": flagged,
+            }
+            collect_ids_from_payload("get_target_drugs", slice_drugs, fetched)
+            blocks.append(
+                "ChEMBL drug safety flags:\n" + json.dumps(slice_drugs, ensure_ascii=False)
+            )
+        if isinstance(trials, dict):
+            stopped = [
+                s
+                for s in (trials.get("studies") or [])
+                if s.get("status") in ("TERMINATED", "SUSPENDED", "WITHDRAWN")
+                or s.get("why_stopped")
+            ]
+            if stopped:
+                slice_trials = {"stopped_studies": stopped}
+                collect_ids_from_payload("search_clinical_trials", slice_trials, fetched)
+                blocks.append(
+                    "ClinicalTrials.gov terminated/suspended studies:\n"
+                    + json.dumps(slice_trials, ensure_ascii=False)
+                )
+
+    if not blocks:
+        return None, {}
+    ids_out = {src: sorted(vals) for src, vals in fetched.items() if vals}
+    return "\n\n".join(blocks), ids_out
+
+
 def build_report_graph(
     llm: BaseChatModel,
     tools: list[BaseTool],
@@ -107,11 +380,12 @@ def build_report_graph(
     max_section_turns: int = 6,
     section_graph: Any | None = None,
 ):
-    """Compile the full multi-section report graph."""
+    """Compile the full multi-section report graph with shared prefetch and parallel sections."""
     compiled_section = section_graph or build_section_graph(
         llm, tools, max_turns=max_section_turns
     )
-    resolve_tool = next((t for t in tools if t.name == "resolve_target"), None)
+    tools_by_name = {t.name: t for t in tools}
+    resolve_tool = tools_by_name.get("resolve_target")
 
     planner_llm = llm.bind_tools([ResearchPlan], tool_choice="auto") | PydanticToolsParser(
         tools=[ResearchPlan], first_tool_only=True
@@ -174,7 +448,82 @@ def build_report_graph(
         return {"resolved_target": resolved.model_dump(mode="json"), "rejection_reason": None}
 
     def route_after_input_guardrail(state: ReportState) -> str:
-        return "end" if state.get("rejection_reason") else "planner"
+        return "end" if state.get("rejection_reason") else "prefetch"
+
+    async def prefetch(state: ReportState) -> dict[str, Any]:
+        """Concurrently fetch shared structured baseline data across sources (0 LLM calls)."""
+        resolved = state.get("resolved_target") or {}
+        ensembl_id = str(resolved.get("ensembl_id") or "")
+        symbol = str(resolved.get("symbol") or state["target"])
+        target_query = state["target"]
+
+        prefetched: dict[str, Any] = {}
+        evidence: dict[str, str] = {}
+
+        async def _fetch_profile() -> None:
+            tool = tools_by_name.get("get_target_profile")
+            if tool and ensembl_id:
+                data = await _safe_invoke_json(tool, {"ensembl_id": ensembl_id})
+                if data:
+                    prefetched["profile"] = data
+                    extract_evidence_from_payload("get_target_profile", data, evidence)
+
+        async def _fetch_diseases() -> None:
+            tool = tools_by_name.get("get_target_diseases")
+            if tool and ensembl_id:
+                data = await _safe_invoke_json(
+                    tool, {"ensembl_id": ensembl_id, "max_results": 20}
+                )
+                if data:
+                    prefetched["diseases"] = data
+                    extract_evidence_from_payload("get_target_diseases", data, evidence)
+
+        async def _fetch_chembl() -> None:
+            search_tool = tools_by_name.get("search_chembl_targets")
+            drugs_tool = tools_by_name.get("get_target_drugs")
+            if not search_tool:
+                return
+            search_data = await _safe_invoke_json(
+                search_tool, {"query": symbol, "max_results": 5}
+            )
+            if not search_data:
+                return
+            extract_evidence_from_payload("search_chembl_targets", search_data, evidence)
+            targets = search_data.get("targets") or []
+            if not targets:
+                return
+            top_target = targets[0]
+            prefetched["chembl_target"] = top_target
+            tid = top_target.get("target_chembl_id")
+            if drugs_tool and tid:
+                drugs_data = await _safe_invoke_json(
+                    drugs_tool, {"target_chembl_id": str(tid), "max_results": 25}
+                )
+                if drugs_data:
+                    prefetched["chembl_drugs"] = drugs_data
+                    extract_evidence_from_payload("get_target_drugs", drugs_data, evidence)
+
+        async def _fetch_trials() -> None:
+            tool = tools_by_name.get("search_clinical_trials")
+            if not tool:
+                return
+            data = await _safe_invoke_json(tool, {"query": target_query, "max_results": 15})
+            if (
+                (not data or not data.get("studies"))
+                and target_query.strip().upper() != symbol.strip().upper()
+            ):
+                data = await _safe_invoke_json(tool, {"query": symbol, "max_results": 15})
+            if data:
+                prefetched["trials"] = data
+                extract_evidence_from_payload("search_clinical_trials", data, evidence)
+
+        await asyncio.gather(
+            _fetch_profile(),
+            _fetch_diseases(),
+            _fetch_chembl(),
+            _fetch_trials(),
+        )
+        return {"prefetched": prefetched, "evidence": evidence}
 
     async def planner(state: ReportState) -> dict[str, Any]:
         requested = list(state["sections_to_run"])
@@ -185,12 +534,15 @@ def build_report_graph(
 
         steps_by_section: dict[SectionName, PlanStep] = {}
         if use_planner and requested:
+            prefetch_summary = _summarize_prefetch(state.get("prefetched") or {})
             prompt = PLANNER_PROMPT.format(
                 target=state["target"],
                 symbol=resolved.get("symbol", state["target"]),
                 ensembl_id=resolved.get("ensembl_id", ""),
                 sections=", ".join(requested),
             )
+            if prefetch_summary:
+                prompt = f"{prompt}\n\nPrefetched baseline overview:\n{prefetch_summary}"
             try:
                 plan_obj = await planner_llm.ainvoke([HumanMessage(prompt)])
                 if plan_obj is not None:
@@ -203,18 +555,30 @@ def build_report_graph(
                 pass
 
         ordered = [steps_by_section.get(sec, default_steps[sec]) for sec in requested]
-        return {
-            "plan": [step.model_dump(mode="json") for step in ordered],
-            "current_index": 0,
-        }
+        return {"plan": [step.model_dump(mode="json") for step in ordered]}
 
-    def route_after_planner(state: ReportState) -> str:
-        return "run_section" if state["plan"] else "assemble_report"
+    def route_after_planner(state: ReportState) -> list[Send] | str:
+        plan = state.get("plan") or []
+        if not plan:
+            return "assemble_report"
+        return [
+            Send(
+                "run_section",
+                {
+                    "target": state["target"],
+                    "resolved_target": state.get("resolved_target"),
+                    "prefetched": state.get("prefetched") or {},
+                    "section_step": step,
+                },
+            )
+            for step in plan
+        ]
 
-    async def run_section(state: ReportState) -> dict[str, Any]:
-        idx = state["current_index"]
-        plan = [PlanStep.model_validate(step) for step in state["plan"]]
-        step = plan[idx]
+    async def run_section(state: SectionTaskState) -> dict[str, Any]:
+        step = PlanStep.model_validate(state["section_step"])
+        prefetched_context, prefetched_ids = build_section_prefetch(
+            step.section, state.get("prefetched") or {}
+        )
 
         sub_state = await compiled_section.ainvoke(
             {
@@ -224,6 +588,8 @@ def build_report_graph(
                 "turns": 0,
                 "plan_focus": step.focus,
                 "resolved_target": state.get("resolved_target"),
+                "prefetched_context": prefetched_context,
+                "prefetched_ids": prefetched_ids,
             }
         )
         section_obj = sub_state["result"]
@@ -233,31 +599,29 @@ def build_report_graph(
             else Section.model_validate(section_obj).model_dump(mode="json")
         )
 
-        step.status = "done"
-        plan[idx] = step
-
-        merged_evidence = dict(state.get("evidence") or {})
-        for k, v in (sub_state.get("evidence") or {}).items():
-            if k not in merged_evidence:
-                merged_evidence[k] = v
-            elif v not in merged_evidence[k]:
-                merged_evidence[k] = (merged_evidence[k] + "\n" + v)[:3500]
-
         return {
-            "plan": [p.model_dump(mode="json") for p in plan],
-            "sections": [*state.get("sections", []), section_dict],
-            "evidence": merged_evidence,
-            "current_index": idx + 1,
+            "plan": [{"section": step.section, "status": "done"}],
+            "sections": [section_dict],
+            "evidence": sub_state.get("evidence") or {},
         }
 
-    def route_after_section(state: ReportState) -> str:
-        if state["current_index"] < len(state["plan"]):
-            return "run_section"
-        return "assemble_report"
-
     async def assemble_report(state: ReportState) -> dict[str, Any]:
-        sections = [Section.model_validate(s) for s in state["sections"]]
         plan = [PlanStep.model_validate(p) for p in state["plan"]]
+        sections_by_name = {
+            sec.name: sec
+            for sec in (Section.model_validate(s) for s in state["sections"])
+        }
+        ordered_sections = [
+            sections_by_name[step.section]
+            for step in plan
+            if step.section in sections_by_name
+        ]
+        # Preserve any section not listed in plan (defensive fallback).
+        plan_names = {step.section for step in plan}
+        for name, sec in sections_by_name.items():
+            if name not in plan_names:
+                ordered_sections.append(sec)
+
         resolved = (
             ResolvedTarget.model_validate(state["resolved_target"])
             if state.get("resolved_target")
@@ -266,11 +630,14 @@ def build_report_graph(
         report = Report(
             target=state["target"],
             resolved_target=resolved,
-            sections=sections,
-            status=_compute_report_status(sections),
+            sections=ordered_sections,
+            status=_compute_report_status(ordered_sections),
             plan=plan,
         )
-        return {"report": report.model_dump(mode="json")}
+        return {
+            "sections": [s.model_dump(mode="json") for s in ordered_sections],
+            "report": report.model_dump(mode="json"),
+        }
 
     async def output_guardrail(state: ReportState) -> dict[str, Any]:
         report = Report.model_validate(state["report"])
@@ -391,6 +758,7 @@ def build_report_graph(
 
     graph = StateGraph(ReportState)
     graph.add_node("input_guardrail", input_guardrail)
+    graph.add_node("prefetch", prefetch)
     graph.add_node("planner", planner)
     graph.add_node("run_section", run_section)
     graph.add_node("assemble_report", assemble_report)
@@ -399,18 +767,15 @@ def build_report_graph(
 
     graph.set_entry_point("input_guardrail")
     graph.add_conditional_edges(
-        "input_guardrail", route_after_input_guardrail, {"planner": "planner", "end": END}
+        "input_guardrail", route_after_input_guardrail, {"prefetch": "prefetch", "end": END}
     )
+    graph.add_edge("prefetch", "planner")
     graph.add_conditional_edges(
         "planner",
         route_after_planner,
-        {"run_section": "run_section", "assemble_report": "assemble_report"},
+        ["run_section", "assemble_report"],
     )
-    graph.add_conditional_edges(
-        "run_section",
-        route_after_section,
-        {"run_section": "run_section", "assemble_report": "assemble_report"},
-    )
+    graph.add_edge("run_section", "assemble_report")
     graph.add_edge("assemble_report", "output_guardrail")
     graph.add_conditional_edges(
         "output_guardrail",
