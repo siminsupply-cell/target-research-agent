@@ -282,7 +282,7 @@ def sanitize_tool_messages(messages: list) -> list:
 
 
 def build_section_graph(
-    llm: BaseChatModel, tools: list[BaseTool], max_turns: int = 6
+    llm: BaseChatModel, tools: list[BaseTool], max_turns: int = 8
 ):
     """Compile a graph: agent <-> tools loop, then a structured finalize node."""
     bound_llm = llm.bind_tools(tools)
@@ -301,10 +301,26 @@ def build_section_graph(
             )
             messages = new_messages
         safe_history = sanitize_tool_messages(messages)
-        reply = await bound_llm.ainvoke([_system_message(state), *safe_history])
+        turns = state.get("turns", 0)
+        call_messages = [_system_message(state), *safe_history]
+        if max_turns >= 3 and turns == max_turns - 2:
+            call_messages.append(
+                HumanMessage(
+                    "Note: You have 1 tool round remaining for this section. "
+                    "Fetch abstracts/details for IDs you already found rather than starting new broad searches."
+                )
+            )
+        elif max_turns >= 2 and turns == max_turns - 1:
+            call_messages.append(
+                HumanMessage(
+                    "Note: This is your final turn for this section. "
+                    "Do NOT call any more tools — reply briefly that you are ready to finalize."
+                )
+            )
+        reply = await bound_llm.ainvoke(call_messages)
         reply = _normalize_tool_call_ids(reply)
         new_messages.append(reply)
-        return {"messages": new_messages, "turns": state.get("turns", 0) + 1}
+        return {"messages": new_messages, "turns": turns + 1}
 
     def route(state: SectionState) -> str:
         last = state["messages"][-1]

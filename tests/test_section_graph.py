@@ -283,6 +283,34 @@ def test_sanitize_tool_messages_repairs_missing_responses_and_drops_orphans():
     assert isinstance(cleaned[-1], HumanMessage)
 
 
+async def test_graceful_wrap_up_cues_injected_near_turn_limit():
+    seen_prompts: list[list] = []
+
+    class RecordingModel(ScriptedChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen_prompts.append(list(messages))
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    llm = RecordingModel(
+        replies=[
+            tool_call("fetch_abstracts", {"pmids": ["111"]}, "c1"),
+            tool_call("fetch_abstracts", {"pmids": ["222"]}, "c2"),
+            AIMessage(content="Ready to finalize."),
+            draft_call([CLAIM_111]),
+        ]
+    )
+    graph = build_section_graph(llm, [FETCH_TOOL], max_turns=3)
+    result = (await graph.ainvoke(_state()))["result"]
+
+    assert result.status == "complete"
+    assert result.note is None
+    # Turn 1 (turns=0): no budget cue; Turn 2 (turns=1 == max_turns-2): 1 tool round left;
+    # Turn 3 (turns=2 == max_turns-1): final turn stop-tools cue.
+    assert "1 tool round remaining" not in str(seen_prompts[0][-1].content)
+    assert "1 tool round remaining" in str(seen_prompts[1][-1].content)
+    assert "final turn" in str(seen_prompts[2][-1].content)
+
+
 @pytest.mark.network
 async def test_research_section_real():
     load_dotenv()

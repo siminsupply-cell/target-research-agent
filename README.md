@@ -27,6 +27,25 @@ human_review      ── [可选] 存在待复核结论时 via interrupt() 暂�
 
 ---
 
+## 界面演示
+
+### 1. 实时链路面板与共享数据预取总览
+左侧展示 `输入校验 → 共享数据预取（5 次并发底表调用）→ 研究计划 → 6 章节并行调研` 全过程，右侧展示 `KRAS G12C` 结构化报告与可点击原始引用：
+
+![Web UI 总览与共享数据预取](docs/assets/demo-overview.png)
+
+### 2. 四源交叉引用与语义护栏拦截
+每条结论附带可点击跳转的 `ChEMBL`、`ClinicalTrials (NCT)`、`Open Targets` 与 `PubMed (PMID)` 溯源芯片；当结论中的数值未被所引摘要直接覆盖时，`output_guardrail` 自动标黄并给出中文复核原因：
+
+![多源引用与语义核查拦截](docs/assets/demo-citations.png)
+
+### 3. 人工复核（Human-in-the-Loop）暂停与决策
+开启「人工复核」后，流程通过 LangGraph `interrupt()` 暂停，筛选「待复核」即可逐条查看原因并选择 **通过 / 剔除 / 保留标记**，提交后从检查点无缝恢复产出终稿：
+
+![人工复核交互界面](docs/assets/demo-hitl.png)
+
+---
+
 ## 核心特性
 
 - **四源独立 MCP 架构**：将 PubMed、Open Targets、ChEMBL、ClinicalTrials.gov 封装为 4 个独立 stdio MCP Server（MCP SDK v2），共享统一韧性 HTTP 底座（超时、限速、指数退避重试、SQLite 本地缓存），上游故障转为可行动 `ToolError` 回传模型降级处理。

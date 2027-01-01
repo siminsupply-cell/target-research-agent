@@ -12,7 +12,7 @@
 
 ### 1. 带轮次上限的 Runner 循环（Runner loop + max_turns）
 - **原设计**：`Runner.run()` 循环执行 `模型推理 → 工具调用 → 回填结果`，直到输出终稿或触及 `max_turns`。
-- **本项目实现**（`agent/section_graph.py`）：每个报告章节是一个独立子图 `agent ↔ tools → finalize`。通过 `max_turns`（默认 6 轮）封顶；触及上限时自动丢弃未响应的末尾工具调用进入 `finalize`，并将该章节显式标记为 `needs_review (turn limit reached)`，不导致整份报告崩溃。
+- **本项目实现**（`agent/section_graph.py`）：每个报告章节是一个独立子图 `agent ↔ tools → finalize`。通过 `max_turns`（默认 8 轮）封顶，并在倒数两轮分别注入“仅剩 1 轮工具调用”和“最终收尾、停止调用工具”的温和提示（graceful wrap-up）；若模型仍强行调用工具而触及上限，则自动丢弃未响应的末尾工具调用进入 `finalize`，并将该章节显式标记为 `needs_review (turn limit reached)`，不导致整份报告崩溃。
 
 ### 2. 结构化终稿输出与修复重试（Structured output）
 - **原设计**：用 Pydantic `output_type` 校验模型最终回答。

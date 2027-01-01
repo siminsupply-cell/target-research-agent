@@ -384,7 +384,7 @@ def build_report_graph(
     use_planner: bool = True,
     deduplicate: bool = False,
     human_in_the_loop: bool = False,
-    max_section_turns: int = 6,
+    max_section_turns: int = 8,
     section_graph: Any | None = None,
 ):
     """Compile the full multi-section report graph with shared prefetch and parallel sections."""

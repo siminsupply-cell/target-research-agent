@@ -280,7 +280,11 @@ function renderReport(data) {
     }
 
     if (sec.note) {
-      block.append(el("p", "section-note", `备注：${sec.note}`));
+      const noteText =
+        sec.note === "turn limit reached"
+          ? "已达检索轮次上限，已基于已获取证据生成结论（可确认是否需要补充）"
+          : sec.note;
+      block.append(el("p", "section-note", `备注：${noteText}`));
     }
 
     if (!indexedClaims.length) {
